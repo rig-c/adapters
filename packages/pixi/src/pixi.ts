@@ -1,4 +1,5 @@
 import { LiveDrawViews, RetainedRuntimeFrame, numberSource, numberOffset, numberCount, type DrawNumbers, type DrawClip, type DrawMesh, type DrawRegion, type DrawSlot } from './live.ts';
+import { createDirectView, isDirectViewEnabled } from './direct-view.ts';
 import { clamp01 } from '@rig-c/adapters-shared';
 import {
   type BlendMode,
@@ -381,6 +382,192 @@ interface SharedPageSourceEntry {
 
 const sharedPageSources = new WeakMap<HTMLImageElement, SharedPageSourceEntry>();
 const livePageSources = new Set<ImageSource>();
+const directViews = new WeakMap<PixiRenderer, {
+  view: ReturnType<typeof createDirectView>;
+  textureFor: (slot: DrawSlot, ordinal: number) => Texture;
+}>();
+const directAccess = new WeakMap<PixiRenderer, {
+  createPages: () => DirectPageTextures;
+  pageImageFor: (slot: DrawSlot, ordinal: number) => HTMLImageElement;
+  updateGroup: () => void;
+  enter: () => void;
+}>();
+
+interface SparePageSource {
+  source: ImageSource;
+  users: number;
+}
+
+interface DirectPageTexture {
+  texture: Texture;
+  primary: SharedPageSourceEntry | undefined;
+  spare: SparePageSource | undefined;
+}
+
+const sparePageSources = new WeakMap<HTMLImageElement, Map<boolean, SparePageSource>>();
+
+function reserveSparePage(pageImage: HTMLImageElement, pma: boolean): SparePageSource {
+  let modes = sparePageSources.get(pageImage);
+  if (!modes) {
+    modes = new Map();
+    sparePageSources.set(pageImage, modes);
+  }
+  let entry = modes.get(pma);
+  if (!entry) {
+    const source = new ImageSource({
+      resource: pageImage,
+      alphaMode: pma ? 'premultiplied-alpha' : 'premultiply-alpha-on-upload',
+      scaleMode: 'linear',
+      addressMode: 'clamp-to-edge',
+      autoGenerateMipmaps: false,
+    });
+    entry = { source, users: 0 };
+    modes.set(pma, entry);
+    livePageSources.add(source);
+  }
+  entry.users++;
+  return entry;
+}
+
+class DirectPageTextures {
+  private readonly pages = new Map<HTMLImageElement, Map<boolean, DirectPageTexture>>();
+
+  constructor(private readonly retainPrimary: (pageImage: HTMLImageElement, pma: boolean) => ImageSource) {}
+
+  get(pageImage: HTMLImageElement, pma: boolean): Texture {
+    let modes = this.pages.get(pageImage);
+    if (!modes) {
+      modes = new Map();
+      this.pages.set(pageImage, modes);
+    }
+    const cached = modes.get(pma);
+    if (cached) return cached.texture;
+
+    let primary = sharedPageSources.get(pageImage);
+    let spare: SparePageSource | undefined;
+    let source: ImageSource;
+    if (!primary || primary.source.destroyed || primary.pma === pma) {
+      source = this.retainPrimary(pageImage, pma);
+      primary = sharedPageSources.get(pageImage);
+    } else {
+      primary = undefined;
+      spare = reserveSparePage(pageImage, pma);
+      source = spare.source;
+    }
+    const texture = new Texture({ source });
+    modes.set(pma, { texture, primary, spare });
+    return texture;
+  }
+
+  refresh(): boolean {
+    let changed = false;
+    for (const [pageImage, modes] of this.pages) {
+      for (const [pma, page] of modes) {
+        // Legacy renders can retag their shared primary between fill and batch submission.
+        if (page.primary && (page.primary.pma !== pma || page.primary.source.destroyed)) {
+          const spare = reserveSparePage(pageImage, pma);
+          page.primary = undefined;
+          page.spare = spare;
+          page.texture.source = spare.source;
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  destroy(): void {
+    for (const [image, modes] of this.pages) {
+      for (const [pma, page] of modes) {
+        page.texture.destroy(false);
+        const spare = page.spare;
+        if (spare && --spare.users === 0) {
+          spare.source.destroy();
+          livePageSources.delete(spare.source);
+          const spares = sparePageSources.get(image)!;
+          spares.delete(pma);
+          if (spares.size === 0) sparePageSources.delete(image);
+        }
+      }
+    }
+    this.pages.clear();
+  }
+}
+
+function destroyDirectView(renderer: PixiRenderer): void {
+  const state = directViews.get(renderer);
+  if (state) {
+    directViews.delete(renderer);
+    state.view.destroy();
+  }
+}
+
+function destroySlotViews(
+  regions: Map<string, RegionSlotEntry>,
+  meshes: Map<string, MeshSlotEntry>,
+  masks: Graphics[],
+  regionTextures: Map<string, Texture>,
+): void {
+  for (const mask of masks) mask.destroy();
+  masks.length = 0;
+  for (const entry of regions.values()) {
+    entry.darkFilter?.destroy();
+    entry.sprite.destroy();
+  }
+  regions.clear();
+  for (const entry of meshes.values()) {
+    entry.darkFilter?.destroy();
+    entry.mesh.destroy();
+    entry.geometry.destroy(true);
+  }
+  meshes.clear();
+  for (const texture of regionTextures.values()) texture.destroy(false);
+  regionTextures.clear();
+}
+
+function assertRigDirectPoser(rig: PixiRig): void {
+  if (isDirectViewEnabled(rig) && rig.player.poser !== 'runtime') {
+    throw new Error(`PIXI_DIRECT_POSER: found ${rig.player.poser}; expected runtime poser`);
+  }
+}
+
+function renderRigFrame(rig: PixiRig, frame: PosedFrame | LiveFrame): void {
+  const { renderer } = rig;
+  if (!isDirectViewEnabled(rig)) {
+    renderer.render(frame);
+    destroyDirectView(renderer);
+    return;
+  }
+
+  assertRigDirectPoser(rig);
+  if (renderer.isDisposed) throw new Error('PIXI_DIRECT_FRAME: expected an active PixiRenderer');
+  const access = directAccess.get(renderer)!;
+  const previous = directViews.get(renderer);
+  let state = previous;
+  if (!state || state.view.destroyed) {
+    const pages = access.createPages();
+    const view = createDirectView(() => pages.refresh());
+    view.once('destroyed', () => pages.destroy());
+    state = {
+      view,
+      textureFor: (slot, ordinal) => pages.get(access.pageImageFor(slot, ordinal), slot.pma),
+    };
+  }
+  const { view, textureFor } = state;
+  try {
+    view.fill(frame, textureFor, BLEND_PIXI, renderer.liveFrameChecks);
+  } catch (error) {
+    if (state !== previous) view.destroy();
+    throw error;
+  }
+
+  access.updateGroup();
+  if (state !== previous || view.parent !== rig) {
+    access.enter();
+    rig.addChild(view);
+    directViews.set(renderer, state);
+  }
+}
 
 /**
  * Returns the number of live shared page `ImageSource` textures currently held
@@ -498,7 +685,50 @@ export class PixiRenderer {
   constructor(
     public readonly root: Container,
     private readonly assets: ModelAssets,
-  ) {}
+  ) {
+    if (root instanceof PixiRig) {
+      directAccess.set(this, {
+        createPages: () => new DirectPageTextures((pageImage, pma) => this.sourceFor(pageImage, pma)),
+        pageImageFor: (slot, ordinal) => {
+          const pageImage = this.assets.pageImages.get(slot.page);
+          const width = pageImage?.naturalWidth || pageImage?.width || 0;
+          const height = pageImage?.naturalHeight || pageImage?.height || 0;
+          if (!pageImage || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+            throw new Error(`PIXI_DIRECT_PAGE: drawOrder[${ordinal}] slot "${slot.slot}" page "${slot.page}" needs a decoded page image`);
+          }
+          return pageImage;
+        },
+        updateGroup: () => {
+          if (this.useRenderGroup) {
+            if (!root.isRenderGroup) {
+              root.enableRenderGroup();
+              this.autoPromotedRenderGroup = true;
+            }
+          } else if (this.autoPromotedRenderGroup && root.isRenderGroup) {
+            root.disableRenderGroup();
+            this.autoPromotedRenderGroup = false;
+          }
+        },
+        enter: () => {
+          root.removeChildren();
+          if (this.rootMask) {
+            if (root.mask === this.rootMask) {
+              root.setMask({ inverse: false });
+              root.mask = null;
+            }
+            this.rootMask.destroy();
+            this.rootMask = null;
+          }
+          destroySlotViews(this.regionPool, this.meshPool, this.maskPool, this.regionTextures);
+          this.lastLiveFrame = null;
+          this.validatedClips.clear();
+          this.validatedPages.clear();
+          this.slotCounts.clear();
+          this.preparedPool.length = 0;
+        },
+      });
+    }
+  }
 
   /** Number of pooled `Sprite` instances currently owned by this renderer. */
   get spriteCount(): number {
@@ -744,6 +974,7 @@ export class PixiRenderer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    destroyDirectView(this);
     if (this.root.mask) {
       this.root.setMask({ inverse: false });
       this.root.mask = null;
@@ -757,25 +988,7 @@ export class PixiRenderer {
       this.rootMask.destroy();
       this.rootMask = null;
     }
-    for (const mask of this.maskPool) {
-      mask.destroy();
-    }
-    this.maskPool.length = 0;
-    for (const entry of this.regionPool.values()) {
-      entry.darkFilter?.destroy();
-      entry.sprite.destroy();
-    }
-    this.regionPool.clear();
-    for (const entry of this.meshPool.values()) {
-      entry.darkFilter?.destroy();
-      entry.mesh.destroy();
-      entry.geometry.destroy(true);
-    }
-    this.meshPool.clear();
-    for (const texture of this.regionTextures.values()) {
-      texture.destroy(false);
-    }
-    this.regionTextures.clear();
+    destroySlotViews(this.regionPool, this.meshPool, this.maskPool, this.regionTextures);
     for (const texture of this.pageTextures.values()) {
       texture.destroy(false);
     }
@@ -1531,9 +1744,16 @@ export class PixiRig extends Container {
    */
   draw(): PosedFrame {
     this.ensureActive('draw');
+    assertRigDirectPoser(this);
     const frame = this.player.posedFrame();
-    this.lastDrawnFrame = frame;
-    this.renderer.render(frame);
+    if (isDirectViewEnabled(this)) {
+      renderRigFrame(this, frame);
+      this.lastDrawnFrame = frame;
+    } else {
+      this.lastDrawnFrame = frame;
+      this.renderer.render(frame);
+      destroyDirectView(this.renderer);
+    }
     return frame;
   }
 
@@ -1544,25 +1764,27 @@ export class PixiRig extends Container {
   renderFrame(frame: PosedFrame | LiveFrame): void {
     this.ensureActive('renderFrame');
     if ('order' in frame) {
-      this.renderer.render(frame);
+      renderRigFrame(this, frame);
       this.lastDrawnFrame = frame;
       return;
     }
     if (frame.generation !== this.player.generation) {
       throw new Error(`PixiRig: live frame generation ${frame.generation} needs current player generation ${this.player.generation}`);
     }
+    assertRigDirectPoser(this);
     if (this.player.poser !== 'runtime') {
       // Live metadata omits sequence and full draw-order z. Keep the exact
       // oracle snapshot rather than fabricate either field for retained reads.
       this.renderFrame(this.player.posedFrame());
       return;
     }
-    this.renderer.render(frame);
+    renderRigFrame(this, frame);
     this.retainedRuntimeFrame.capture(frame, this.snapshotSeed);
     this.lastDrawnFrame = null;
   }
 
   private drawCurrent(): void {
+    assertRigDirectPoser(this);
     this.renderFrame(this.player.poser === 'runtime' ? this.player.liveFrame() : this.player.posedFrame());
   }
 
