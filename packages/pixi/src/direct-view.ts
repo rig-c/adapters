@@ -6,6 +6,7 @@ import {
 } from './live.ts';
 
 const version = '8.22.0';
+const pixiVersion = String(Pixi.VERSION);
 const pipeId = 'rigDirect';
 const enabledRigs = new WeakSet<Pixi.Container>();
 let views = 0;
@@ -115,7 +116,7 @@ interface DrawPlan {
 }
 
 // Leave the class body and version-sensitive named exports untouched on older peers.
-const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null = Pixi.VERSION === version ? class extends Pixi.ViewContainer<Pixi.GPUData> implements DirectView {
+const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null = pixiVersion === version ? class extends Pixi.ViewContainer<Pixi.GPUData> implements DirectView {
   readonly renderPipeId = pipeId;
   readonly batched = true;
   // CPU-side frame data, also inspected by the isolated batch negative controls.
@@ -332,7 +333,7 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
 
 export function createDirectView(refreshPages: () => boolean): DirectView {
   if (!DirectViewClass) {
-    throw new Error(`PIXI_DIRECT_VERSION: found PixiJS ${Pixi.VERSION}; expected ${version}`);
+    throw new Error(`PIXI_DIRECT_VERSION: found PixiJS ${pixiVersion}; expected ${version}`);
   }
   return new DirectViewClass(refreshPages);
 }
@@ -371,12 +372,12 @@ class DirectPipe implements Pixi.RenderPipe<DirectView> {
   }
 
   validateRenderable(view: DirectView): boolean {
-    assertDirectRenderer(this.renderer.type, Pixi.VERSION);
+    assertDirectRenderer(this.renderer.type, pixiVersion);
     return this.packed(view)?.layout !== view.layout;
   }
 
   addRenderable(view: DirectView, instructions: Pixi.InstructionSet): void {
-    assertDirectRenderer(this.renderer.type, Pixi.VERSION);
+    assertDirectRenderer(this.renderer.type, pixiVersion);
     let entries = this.submissions.get(instructions);
     if (!entries) {
       entries = new WeakMap();
@@ -414,7 +415,7 @@ class DirectPipe implements Pixi.RenderPipe<DirectView> {
   }
 
   updateRenderable(view: DirectView): void {
-    assertDirectRenderer(this.renderer.type, Pixi.VERSION);
+    assertDirectRenderer(this.renderer.type, pixiVersion);
     const entry = this.packed(view);
     if (entry?.layout !== view.layout) return;
     const roundPixels = (this.renderer._roundPixels | view._roundPixels) as 0 | 1;
@@ -449,7 +450,7 @@ class DirectPipe implements Pixi.RenderPipe<DirectView> {
 }
 
 function directPipeFor(renderer: Pixi.Renderer): DirectPipe {
-  assertDirectRenderer(renderer.type, Pixi.VERSION);
+  assertDirectRenderer(renderer.type, pixiVersion);
   const webgl = renderer as Pixi.WebGLRenderer;
   const renderPipes = webgl.renderPipes as typeof webgl.renderPipes & { rigDirect?: DirectPipe };
   // An application can import the adapter after initializing its WebGL renderer.
