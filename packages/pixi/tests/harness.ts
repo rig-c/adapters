@@ -11,7 +11,7 @@ import {
   RigPlayer,
   type SlotFilter,
 } from '@rig-c/play';
-import { ColorMatrixFilter, Container, Mesh, type MeshGeometry, Sprite, Ticker, WebGLRenderer, WebGPURenderer } from 'pixi.js';
+import { ColorMatrixFilter, Container, Mesh, type MeshGeometry, Sprite, Texture, Ticker, WebGLRenderer, WebGPURenderer } from 'pixi.js';
 import * as PixiNamespace from 'pixi.js';
 import type { LiveFrame, LiveNumbers } from '@rig-c/play';
 
@@ -463,13 +463,16 @@ function mutateFrame(frame: PosedFrame, mutant: PictureMutant): PosedFrame {
   return frame;
 }
 
-type BatchMutant = 'none' | 'shift-vertex' | 'swap-order' | 'drop-tint' | 'additive-as-normal' | 'ignore-clip' | 'drop-dark';
+type TextureMutant = 'offset-uv' | 'other-page' | 'flip-pma';
+type BatchMutant = 'none' | 'shift-vertex' | 'swap-order' | 'drop-tint' | 'additive-as-normal' |
+  'ignore-clip' | 'drop-dark' | TextureMutant;
 interface BatchProbeOptions {
   rigName: string;
   animation?: string;
   time: number;
   mutant?: BatchMutant;
   pma?: boolean;
+  pagePair?: boolean;
 }
 
 const BATCH_POSITION_TOLERANCE = 1e-6;
@@ -498,6 +501,49 @@ function expectedColorMatrix(slot: PosedSlot): number[] {
   ].map(Math.fround);
 }
 
+function twoPageFrame(frame: PosedFrame): PosedFrame {
+  const first = frame.order.find((slot) => slot.kind === 'region');
+  const second = frame.order.find((slot) => slot.kind === 'region' && slot.page !== first?.page);
+  if (!first || !second) throw new Error('page control needs regions from two distinct pages');
+  return { order: [first, second] };
+}
+
+function plantTextureDefect(mutant: TextureMutant, root: Container, frame: PosedFrame) {
+  const sprite = root.children[0];
+  if (!(sprite instanceof Sprite)) throw new Error(`${mutant} control needs a first region`);
+  const original = sprite.texture;
+  const source = original.source;
+  const slot = frame.order[0];
+  if (mutant === 'flip-pma') {
+    if (!slot.pma || source.alphaMode !== 'premultiplied-alpha') {
+      throw new Error('flip-pma control needs a premultiplied page');
+    }
+    source.alphaMode = 'premultiply-alpha-on-upload';
+    source.update();
+    return {
+      detail: { slot: slot.slot, page: slot.page, alphaMode: source.alphaMode },
+      restore: () => { source.alphaMode = 'premultiplied-alpha'; source.update(); },
+    };
+  }
+
+  const alternate = mutant === 'other-page' ? root.children[1] : sprite;
+  if (!(alternate instanceof Sprite) || (mutant === 'other-page' && alternate.texture.source === source)) {
+    throw new Error('other-page control needs two region textures on different pages');
+  }
+  const replacement = new Texture({
+    source: alternate.texture.source, frame: original.frame, orig: original.orig, trim: original.trim,
+    rotate: original.rotate, defaultAnchor: original.defaultAnchor,
+  });
+  const { x0, y0, x1, y1, x2, y2, x3, y3 } = original.uvs;
+  const du = mutant === 'offset-uv' ? 1 / source.pixelWidth : 0;
+  Object.assign(replacement.uvs, { x0: x0 + du, y0, x1: x1 + du, y1, x2: x2 + du, y2, x3: x3 + du, y3 });
+  sprite.texture = replacement;
+  return {
+    detail: { slot: slot.slot, page: slot.page, submittedPage: mutant === 'other-page' ? frame.order[1].page : slot.page, du },
+    restore: () => { sprite.texture = original; replacement.destroy(); },
+  };
+}
+
 async function batchProbe(options: BatchProbeOptions) {
   const baseAssets = await getAssets(options.rigName);
   const { frame: baseFrame } = poseAt(baseAssets, options.time, options.animation);
@@ -505,9 +551,11 @@ async function batchProbe(options: BatchProbeOptions) {
     ...baseAssets,
     pageImages: await getPmaTwinPages(options.rigName, baseAssets),
   } : baseAssets;
-  const frame = options.pma ? { order: baseFrame.order.map((slot) => ({ ...slot, pma: true })) } : baseFrame;
+  const chosen = options.pagePair ? twoPageFrame(baseFrame) : baseFrame;
+  const frame = options.pma ? { order: chosen.order.map((slot) => ({ ...slot, pma: true })) } : chosen;
   const mutant = options.mutant ?? 'none';
-  const submitted = mutant === 'shift-vertex' ? frame : mutateFrame(frame, mutant);
+  const textureMutant = mutant === 'offset-uv' || mutant === 'other-page' || mutant === 'flip-pma';
+  const submitted = mutant === 'shift-vertex' || textureMutant ? frame : mutateFrame(frame, mutant);
   const bounds = computeFrameBounds([frame]);
   const gl = await getPixiGl(bounds.width, bounds.height);
   const stage = new Container();
@@ -519,8 +567,10 @@ async function batchProbe(options: BatchProbeOptions) {
   stage.position.set(x, y);
   stage.addChild(root);
   const pixi = new PixiRenderer(root, assets);
+  let plant: ReturnType<typeof plantTextureDefect> | undefined;
   try {
     pixi.render(submitted);
+    if (textureMutant) plant = plantTextureDefect(mutant, root, frame);
     if (mutant === 'shift-vertex') {
       const target = root.children.find((child) => child instanceof Mesh);
       if (!(target instanceof Mesh)) throw new Error('shift-vertex control needs a mesh');
@@ -573,6 +623,14 @@ async function batchProbe(options: BatchProbeOptions) {
           childErrors.add('dark');
         }
         if (Boolean(root.mask || child.mask) !== Boolean(slot.clip)) childErrors.add('clip');
+        const source = child.texture.source;
+        if (source.resource !== pageImage) childErrors.add('page');
+        if ((source.alphaMode === 'premultiplied-alpha') !== slot.pma) childErrors.add('pma');
+        if (child instanceof Sprite) {
+          const { x0, y0, x1, y1, x2, y2, x3, y3 } = child.texture.uvs;
+          const uvs = [x3, y3, x0, y0, x1, y1, x2, y2];
+          if (maxDelta(uvs.map(Math.fround), Array.from(slot.uvs, Math.fround)) !== 0) childErrors.add('uv');
+        }
       } else {
         childErrors.add('count');
       }
@@ -615,9 +673,11 @@ async function batchProbe(options: BatchProbeOptions) {
     if (root.children.length !== frame.order.length) childErrors.add('count');
     return {
       batchErrors: [...batchErrors], childErrors: [...childErrors], positionDelta, childDelta,
+      plant: plant?.detail,
       slots: frame.order.length, indices: mapped.indexCount, spans: spans.length, clipped, dark, premultiplied,
     };
   } finally {
+    plant?.restore();
     pixi.dispose();
     stage.destroy({ children: true });
   }

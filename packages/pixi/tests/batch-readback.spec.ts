@@ -55,6 +55,30 @@ for (const [rigName, animation, mutant, batchError, childError] of defects) {
   });
 }
 
+const textureDefects = [
+  [{ rigName: 'walk', mutant: 'offset-uv' }, 'uv'],
+  [{ rigName: 'walk', mutant: 'other-page', pagePair: true }, 'page'],
+  [{ rigName: 'glow', animation: 'burn', mutant: 'flip-pma', pma: true }, 'pma'],
+] as const;
+
+for (const [options, field] of textureDefects) {
+  test(`batch and children reject only ${field}`, async ({ page }, info) => {
+    await openHarness(page);
+    const probe = (input: Options) => page.evaluate((value) => window.rigAdaptersHarness.batchProbe(value), input);
+    const clean = await probe({ ...options, mutant: 'none', time: 0.5 });
+    expect(clean.batchErrors).toEqual([]);
+    expect(clean.childErrors).toEqual([]);
+
+    const result = await probe({ ...options, time: 0.5 });
+    console.log(`[batch:${info.project.name}] ${options.mutant} ${JSON.stringify(result)}`);
+    expect(result.positionDelta).toBe(clean.positionDelta);
+    expect(result.childDelta).toBe(clean.childDelta);
+    const expected = process.env.PIXI_BATCH_PLANTED_RED === '1' ? [] : [field];
+    expect.soft(result.batchErrors, 'batch texture fields').toEqual(expected);
+    expect.soft(result.childErrors, 'child texture fields').toEqual(expected);
+  });
+}
+
 test('batch readback refuses unsupported Pixi internals by name', async ({ page }, info) => {
   await openHarness(page);
   const cases = [
