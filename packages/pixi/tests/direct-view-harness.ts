@@ -1,9 +1,9 @@
 import { fixtureModelUrl } from '@rig-c/adapters-shared/fixtures';
 import { CanvasRenderer, loadModel, type ModelAssets, type PosedFrame } from '@rig-c/play';
-import { Container, Matrix, Mesh, RendererType, Sprite, type BLEND_MODES, type Texture, VERSION, WebGLRenderer } from 'pixi.js';
+import { CanvasRenderer as PixiCanvasRenderer, Container, Matrix, Mesh, RendererType, Sprite, type BLEND_MODES, type Texture, VERSION, WebGLRenderer } from 'pixi.js';
 
 import { assertDirectRenderer, directViewCounts, setDirectViewEnabled } from '../src/direct-view.ts';
-import { getLivePageTextureCount, getPageRefCount, getSharedPageSource, PixiRig } from '../src/pixi.ts';
+import { getLivePageTextureCount, getPageRefCount, getSharedPageSource, PixiRig, readMeshScreenVertices, readSpriteScreenCorners } from '../src/pixi.ts';
 import { mapBatchSlots, readBatch } from './batch-readback.ts';
 import { directViewCounters } from './direct-view-counters.ts';
 
@@ -120,7 +120,7 @@ function canvas2d(width: number, height: number) {
   return { canvas, ctx };
 }
 
-function pngOnBackdrop(source: HTMLCanvasElement) {
+export function pngOnBackdrop(source: HTMLCanvasElement) {
   const { canvas, ctx } = canvas2d(source.width, source.height);
   ctx.fillStyle = BACKDROP;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -128,7 +128,7 @@ function pngOnBackdrop(source: HTMLCanvasElement) {
   return canvas.toDataURL('image/png').split(',')[1];
 }
 
-function viewport(frame: PosedFrame) {
+export function viewport(frame: PosedFrame) {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const slot of frame.order) {
     const points = slot.kind === 'region' ? slot.corners : slot.vertices;
@@ -156,7 +156,7 @@ function canvasPicture(frame: PosedFrame, assets: ModelAssets, bounds: ReturnTyp
   }
 }
 
-async function createWebGL(width: number, height: number) {
+export async function createWebGL(width: number, height: number) {
   const renderer = new WebGLRenderer();
   await renderer.init({ width, height, resolution: 1, antialias: false,
     backgroundAlpha: 0, preserveDrawingBuffer: true, clearBeforeRender: true });
@@ -338,15 +338,15 @@ async function sample(options: SampleOptions) {
     const direct = makeRig(directStage, assets);
     playSeek(direct, animation, 0);
     const initiallyDefault = children(direct);
-    setDirectViewEnabled(direct, true);
+    const bounds = viewport(frame);
+    const renderer = await getWebGL(bounds.width, bounds.height);
+    setDirectViewEnabled(direct, true, renderer);
     direct.play(animation, { loop: false });
     const stale = options.mutant === 'stale-position'
       ? directView(direct).draws.map(draw => ({ ...draw, positions: draw.positions.slice() })) : undefined;
     direct.seek(options.time);
     if (options.mutant) plant(directView(direct), options.mutant, stale);
 
-    const bounds = viewport(frame);
-    const renderer = await getWebGL(bounds.width, bounds.height);
     const viewX = -bounds.x, viewY = bounds.y + bounds.height;
     defaultStage.position.set(viewX, viewY);
     directStage.position.set(viewX, viewY);
@@ -439,7 +439,7 @@ async function lifecycle(leak: boolean) {
     if (!page) throw new Error('DIRECT_EVIDENCE_PAGE: expected the keeper’s first page');
     const source = getSharedPageSource(page);
     const defaultChildren = children(keeper);
-    setDirectViewEnabled(anchor, true);
+    setDirectViewEnabled(anchor, true, renderer);
     playSeek(anchor, 'walk', 0.5);
     renderer.render({ container: stage });
     const anchored = resources();
@@ -450,7 +450,7 @@ async function lifecycle(leak: boolean) {
     let isolated = true;
     for (let i = 0; i < 100; i++) {
       held = makeRig(stage, assets);
-      setDirectViewEnabled(held, true);
+      setDirectViewEnabled(held, true, renderer);
       playSeek(held, 'walk', 0.5);
       renderer.render({ container: stage });
       const active = resources();
@@ -519,7 +519,7 @@ async function contextRestore(stale: boolean) {
     document.body.appendChild(renderer.canvas);
     stage.position.set(-bounds.x, bounds.y + bounds.height);
     nextStage.position.copyFrom(stage.position);
-    setDirectViewEnabled(rig, true);
+    setDirectViewEnabled(rig, true, renderer);
     playSeek(rig, 'wave', 0);
     const initial = read(renderer, stage);
     const lostEvent = waitEvent(renderer.canvas, 'webglcontextlost');
@@ -567,7 +567,7 @@ async function reconfigure(change: Change, plantOmission: boolean) {
     const initial = record(directStage);
     const initialChildren = children(direct);
     const beforeSlots = baseline.posedFrame().order.map(slot => slot.slot);
-    setDirectViewEnabled(direct, true);
+    setDirectViewEnabled(direct, true, renderer);
     direct.seek(0.5);
     const enabled = resources();
     const onChildren = children(direct);
@@ -599,40 +599,132 @@ async function reconfigure(change: Change, plantOmission: boolean) {
 }
 
 type Refusal = 'clip' | 'dark' | 'oracle' | 'backend' | 'version';
-async function refusal(kind: Refusal, bypass: boolean) {
-  if (kind === 'backend' || kind === 'version') {
-    const type = kind === 'backend' && !bypass ? RendererType.WEBGPU : RendererType.WEBGL;
-    const version = kind === 'version' && !bypass ? '8.21.0' : VERSION;
-    let message = '';
-    try { assertDirectRenderer(type, version); }
-    catch (error) { message = error instanceof Error ? error.message : String(error); }
-    return { message, found: kind === 'backend' ? RendererType[type] : version, slot: '', poser: '' };
-  }
-  const name = kind === 'clip' ? 'figure' : kind === 'dark' ? 'duo' : 'walk';
-  const animation = kind === 'clip' ? 'mask' : kind === 'dark' ? 'shift' : 'walk';
+function refusal(kind: 'backend' | 'version', bypass: boolean) {
+  const type = kind === 'backend' && !bypass ? RendererType.WEBGPU : RendererType.WEBGL;
+  const version = kind === 'version' && !bypass ? '8.21.0' : VERSION;
+  let message = '';
+  try { assertDirectRenderer(type, version); }
+  catch (error) { message = error instanceof Error ? error.message : String(error); }
+  return { message, found: kind === 'backend' ? RendererType[type] : version };
+}
+
+function stockChildren(rig: PixiRig) {
+  return rig.children.map(child => {
+    if (!(child instanceof Sprite || child instanceof Mesh)) return { unexpected: child.renderPipeId };
+    return {
+      slot: child.label,
+      points: child instanceof Sprite ? readSpriteScreenCorners(child) : readMeshScreenVertices(child),
+      tint: child.tint,
+      alpha: child.alpha,
+      blend: child.blendMode,
+      pma: child.texture.source.alphaMode,
+    };
+  });
+}
+
+async function fallback(kind: Refusal) {
+  const name = kind === 'clip' ? 'figure' : kind === 'dark' ? 'duo' : 'turned';
   const assets = await getAssets(name);
-  const stage = new Container();
-  const rig = makeRig(stage, assets, kind === 'oracle' ? 'oracle' : 'auto');
+  const animation = kind === 'clip' ? 'mask' : assets.animations[0].name;
+  const referenceStage = new Container(), candidateStage = new Container();
+  const poser = kind === 'oracle' ? 'oracle' : 'auto';
+  const reference = makeRig(referenceStage, assets, poser);
+  const candidate = makeRig(candidateStage, assets, poser);
+  const host = kind === 'backend' ? new PixiCanvasRenderer() : new WebGLRenderer();
   try {
-    playSeek(rig, animation, 0.5);
-    const frame = rig.posedFrame();
-    const slot = frame.order.find(s => kind === 'clip' ? s.clip : kind === 'dark' ? s.dark : false)?.slot ?? '';
-    const poser = rig.player.poser;
-    if (!bypass) setDirectViewEnabled(rig, true);
-    let message = '';
-    try {
-      rig.seek(0.5);
-      (await getWebGL(256, 256)).render({ container: stage });
-    } catch (error) {
-      message = error instanceof Error ? error.message : String(error);
+    playSeek(reference, animation, 0.5);
+    const frame = reference.posedFrame();
+    const bounds = viewport(frame);
+    await host.init({ width: bounds.width, height: bounds.height, resolution: 1, backgroundAlpha: 0,
+      preserveDrawingBuffer: true, clearBeforeRender: true, antialias: false });
+    referenceStage.position.set(-bounds.x, bounds.y + bounds.height);
+    candidateStage.position.copyFrom(referenceStage.position);
+    const webgl = host instanceof WebGLRenderer && kind !== 'version' ? host : null;
+    function capture(stage: Container) {
+      const spans = webgl ? readBatch(webgl, stage) : null;
+      if (!webgl) host.render({ container: stage });
+      const batch = spans?.map(({ page, ...span }) => ({
+        ...span, page: [...assets.pageImages].find(([, image]) => image === page.resource)?.[0] ?? '<unknown>',
+      }));
+      return { batch, picture: pngOnBackdrop(host.canvas) };
     }
-    return { message, found: '', slot, poser };
+    const expected = capture(referenceStage);
+    const before = resources();
+    setDirectViewEnabled(candidate, true, host, kind === 'version' ? '8.21.0' : VERSION);
+    playSeek(candidate, animation, 0.5);
+    const actual = capture(candidateStage);
+    return {
+      name, animation, time: 0.5, poser: candidate.player.poser,
+      clip: frame.order.some(slot => slot.clip !== undefined),
+      dark: frame.order.some(slot => slot.dark !== undefined),
+      expected, actual, before, after: resources(),
+      slots: frame.order.map(slot => slot.slot),
+      referenceChildren: stockChildren(reference),
+      candidateChildren: stockChildren(candidate),
+    };
   } finally {
-    stage.destroy({ children: true });
+    candidateStage.destroy({ children: true });
+    referenceStage.destroy({ children: true });
+    host.destroy();
   }
 }
 
-const harness = { sample, defaultPipeFootprint, lifecycle, contextRestore, reconfigure, refusal, directViewCounters };
+async function lossRouting() {
+  const assets = await getAssets('flex');
+  const referenceStage = new Container(), candidateStage = new Container();
+  const reference = makeRig(referenceStage, assets);
+  const candidate = makeRig(candidateStage, assets);
+  let host: WebGLRenderer | undefined;
+  try {
+    playSeek(reference, 'wave', 0.5);
+    const bounds = viewport(reference.posedFrame());
+    host = await createWebGL(bounds.width, bounds.height);
+    if (!host.gl.getExtension('WEBGL_lose_context')) {
+      return { status: 'SKIP' as const, reason: 'WEBGL_lose_context unavailable' };
+    }
+    document.body.appendChild(host.canvas);
+    referenceStage.position.set(-bounds.x, bounds.y + bounds.height);
+    candidateStage.position.copyFrom(referenceStage.position);
+    setDirectViewEnabled(candidate, true, host);
+    playSeek(candidate, 'wave', 0);
+    reference.seek(0);
+    const renderer = host;
+    function capture(time: number) {
+      const expected = read(renderer, referenceStage).spans;
+      const referencePng = pngOnBackdrop(renderer.canvas);
+      const actual = read(renderer, candidateStage).spans;
+      return {
+        time, pair: compare(actual, expected), indices: actual.reduce((n, span) => n + span.vertices.length, 0),
+        referencePng, candidatePng: pngOnBackdrop(renderer.canvas),
+        children: candidate.children.map(child => child.renderPipeId),
+      };
+    }
+    const initial = capture(0);
+    const lost = waitEvent(host.canvas, 'webglcontextlost');
+    const restored = waitEvent(host.canvas, 'webglcontextrestored');
+    host.context.forceContextLoss();
+    await lost;
+    reference.advance(0.25);
+    candidate.advance(0.25);
+    const duringLoss = {
+      time: 0.25, contextLost: host.gl.isContextLost(),
+      referenceChildren: stockChildren(reference), candidateChildren: stockChildren(candidate),
+      evidence: 'not available: WebGL context is lost',
+    };
+    await restored;
+    reference.advance(0.25);
+    candidate.advance(0.25);
+    return { status: 'observed' as const, initial, duringLoss, restored: capture(0.5) };
+  } finally {
+    candidateStage.destroy({ children: true });
+    referenceStage.destroy({ children: true });
+    host?.canvas.remove();
+    host?.destroy();
+  }
+}
+
+const harness = { sample, defaultPipeFootprint, lifecycle, contextRestore, reconfigure, refusal, directViewCounters,
+  fallback, lossRouting };
 declare global {
   interface Window {
     rigAdaptersDirectViewHarness: typeof harness;

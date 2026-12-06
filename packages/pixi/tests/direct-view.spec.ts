@@ -229,9 +229,6 @@ test.describe('Pixi direct view (#147)', () => {
   }
 
   const refusals = [
-    ['clip', 'PIXI_DIRECT_CLIP'],
-    ['dark', 'PIXI_DIRECT_DARK'],
-    ['oracle', 'PIXI_DIRECT_POSER'],
     ['backend', 'PIXI_DIRECT_BACKEND'],
     ['version', 'PIXI_DIRECT_VERSION'],
   ] as const;
@@ -241,20 +238,60 @@ test.describe('Pixi direct view (#147)', () => {
         const result = await page.evaluate(input =>
           window.rigAdaptersDirectViewHarness.refusal(input.kind, input.bypass), { kind, bypass });
         console.log(`[direct:${info.project.name}] refusal ${kind} bypass=${bypass} ${JSON.stringify(result)}`);
-        if (kind === 'clip' || kind === 'dark') {
-          expect.soft(result.slot, 'input actually carries the effect').not.toBe('');
-          expect.soft(result.poser).toBe('runtime');
-        }
-        if (kind === 'oracle') expect.soft(result.poser).toContain('oracle:');
         if (bypass && !PLANTED_RED) {
           expect.soft(result.message).toBe('');
         } else {
           expect.soft(result.message).toMatch(field);
-          if (result.slot) expect.soft(result.message).toContain(result.slot);
-          if (kind === 'oracle' && !bypass) expect.soft(result.message).toContain(result.poser);
           if (result.found && !bypass) expect.soft(result.message).toContain(result.found);
         }
       }
     });
   }
+
+  for (const kind of ['clip', 'dark', 'oracle', 'backend', 'version'] as const) {
+    test(`#152 routes ${kind} through the per-slot renderer`, async ({ page }, info) => {
+      const { expected, actual, ...route } = await page.evaluate(value =>
+        window.rigAdaptersDirectViewHarness.fallback(value), kind);
+      const metrics = await picture(page, expected.picture, actual.picture);
+      console.log(`[routing:${info.project.name}] ${kind} ${JSON.stringify({
+        ...route, indices: actual.batch?.reduce((n, span) => n + span.vertices.length, 0), metrics,
+      })}`);
+      if (kind === 'clip' || kind === 'dark') {
+        expect(route[kind]).toBe(true);
+        expect(route.poser).toBe('runtime');
+      }
+      if (kind === 'oracle') expect(route.poser).toContain('oracle:');
+      expect(route.slots.length).toBeGreaterThan(0);
+      expect(route.candidateChildren).toEqual(route.referenceChildren);
+      expect(route.candidateChildren.map(child => 'slot' in child ? child.slot : child.unexpected)).toEqual(route.slots);
+      expect(route.after).toEqual(route.before);
+      if (kind !== 'backend' && kind !== 'version') {
+        expect(expected.batch?.length).toBeGreaterThan(0);
+        expect(actual.batch).toEqual(expected.batch);
+      }
+      expect(picturePasses(metrics)).toBe(true);
+    });
+  }
+
+  test('#152 routes around actual WebGL context loss and back on restore', async ({ page }, info) => {
+    const result = await page.evaluate(() => window.rigAdaptersDirectViewHarness.lossRouting());
+    if (result.status === 'SKIP') {
+      console.log(`[routing:${info.project.name}] loss SKIP ${result.reason}`);
+      test.skip(true, result.reason);
+      return;
+    }
+    const { duringLoss } = result;
+    console.log(`[routing:${info.project.name}] loss@0.25 ${JSON.stringify(duringLoss)}`);
+    expect(duringLoss.contextLost).toBe(true);
+    expect(duringLoss.referenceChildren.length).toBeGreaterThan(0);
+    expect(duringLoss.candidateChildren).toEqual(duringLoss.referenceChildren);
+    for (const { referencePng, candidatePng, ...step } of [result.initial, result.restored]) {
+      const metrics = await picture(page, referencePng, candidatePng);
+      console.log(`[routing:${info.project.name}] flex/wave@${step.time} ${JSON.stringify({ ...step, metrics })}`);
+      expect(step.children).toEqual(['rigDirect']);
+      expect(step.indices).toBeGreaterThan(0);
+      expect(step.pair.errors).toEqual([]);
+      expect(picturePasses(metrics)).toBe(true);
+    }
+  });
 });

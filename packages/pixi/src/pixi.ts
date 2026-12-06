@@ -1,5 +1,5 @@
 import { LiveDrawViews, RetainedRuntimeFrame, numberSource, numberOffset, numberCount, type DrawNumbers, type DrawClip, type DrawMesh, type DrawRegion, type DrawSlot } from './live.ts';
-import { createDirectView, isDirectViewEnabled } from './direct-view.ts';
+import { canDrawDirect, createDirectView, isDirectViewEnabled } from './direct-view.ts';
 import { clamp01 } from '@rig-c/adapters-shared';
 import {
   type BlendMode,
@@ -525,21 +525,17 @@ function destroySlotViews(
   regionTextures.clear();
 }
 
-function assertRigDirectPoser(rig: PixiRig): void {
-  if (isDirectViewEnabled(rig) && rig.player.poser !== 'runtime') {
-    throw new Error(`PIXI_DIRECT_POSER: found ${rig.player.poser}; expected runtime poser`);
-  }
-}
-
 function renderRigFrame(rig: PixiRig, frame: PosedFrame | LiveFrame): void {
   const { renderer } = rig;
-  if (!isDirectViewEnabled(rig)) {
+  if (rig.player.poser !== 'runtime' || !canDrawDirect(rig, frame)) {
     renderer.render(frame);
+    // The stock frame validated and drew successfully. Detach the direct
+    // view before releasing its private textures. Shared pages stay retained
+    // by this renderer and the direct pipe lives as long as its Pixi host.
     destroyDirectView(renderer);
     return;
   }
 
-  assertRigDirectPoser(rig);
   if (renderer.isDisposed) throw new Error('PIXI_DIRECT_FRAME: expected an active PixiRenderer');
   const access = directAccess.get(renderer)!;
   const previous = directViews.get(renderer);
@@ -1744,7 +1740,6 @@ export class PixiRig extends Container {
    */
   draw(): PosedFrame {
     this.ensureActive('draw');
-    assertRigDirectPoser(this);
     const frame = this.player.posedFrame();
     if (isDirectViewEnabled(this)) {
       renderRigFrame(this, frame);
@@ -1771,7 +1766,6 @@ export class PixiRig extends Container {
     if (frame.generation !== this.player.generation) {
       throw new Error(`PixiRig: live frame generation ${frame.generation} needs current player generation ${this.player.generation}`);
     }
-    assertRigDirectPoser(this);
     if (this.player.poser !== 'runtime') {
       // Live metadata omits sequence and full draw-order z. Keep the exact
       // oracle snapshot rather than fabricate either field for retained reads.
@@ -1784,7 +1778,6 @@ export class PixiRig extends Container {
   }
 
   private drawCurrent(): void {
-    assertRigDirectPoser(this);
     this.renderFrame(this.player.poser === 'runtime' ? this.player.liveFrame() : this.player.posedFrame());
   }
 

@@ -8,18 +8,45 @@ import {
 const version = '8.22.0';
 const pixiVersion = String(Pixi.VERSION);
 const pipeId = 'rigDirect';
-const enabledRigs = new WeakSet<Pixi.Container>();
+const enabledRigs = new WeakMap<Pixi.Container, WeakRef<Pixi.WebGLRenderer> | null>();
 let views = 0;
 let pipes = 0;
 
 /** Internal experiment switch. The next rig draw applies the change. */
-export function setDirectViewEnabled(rig: Pixi.Container, enabled: boolean): void {
-  if (enabled) enabledRigs.add(rig);
-  else enabledRigs.delete(rig);
+export function setDirectViewEnabled(
+  rig: Pixi.Container,
+  enabled: boolean,
+  host?: Pixi.Renderer,
+  hostVersion = pixiVersion,
+): void {
+  if (!enabled) {
+    enabledRigs.delete(rig);
+    return;
+  }
+  // A Pixi container has no renderer until its host submits it. The internal
+  // opt-in can identify that host before the first synchronous rig draw.
+  enabledRigs.set(rig, host?.type === Pixi.RendererType.WEBGL &&
+    hostVersion === version && pixiVersion === version
+    ? new WeakRef(host as Pixi.WebGLRenderer) : null);
 }
 
 export function isDirectViewEnabled(rig: Pixi.Container): boolean {
   return enabledRigs.has(rig);
+}
+
+export function canDrawDirect(rig: Pixi.Container, frame: LiveFrame | PosedFrame): boolean {
+  const host = enabledRigs.get(rig)?.deref();
+  if (!host?.gl || host.gl.isContextLost()) return false;
+  if ('order' in frame) {
+    return Array.isArray(frame.order) && !frame.order.some(slot => slot?.clip != null || slot?.dark != null);
+  }
+  const { count, drawOrder, attachments } = frame;
+  if (!Number.isInteger(count) || count < 0 || count > drawOrder.length) return false;
+  for (let i = 0; i < count; i++) {
+    const attachment = attachments[drawOrder[i]];
+    if (attachment?.clip != null || attachment?.dark != null) return false;
+  }
+  return true;
 }
 
 export function directViewCounts(): { views: number; pipes: number } {
@@ -179,15 +206,13 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
     const plans = this.plans;
     let layoutChanged = order.length !== draws.length;
 
-    // Refuse unsupported effects before acquiring any render resources.
+    // Validate slot kinds before acquiring any render resources.
     for (let ordinal = 0; ordinal < order.length; ordinal++) {
       const slot: DrawSlot = order[ordinal];
       const slotName = typeof slot?.slot === 'string' ? slot.slot : '<unnamed>';
       if (!slot || (slot.kind !== 'region' && slot.kind !== 'mesh')) {
         refuse('SLOT', ordinal, slotName, 'expected a region or mesh');
       }
-      if (slot.clip !== undefined) refuse('CLIP', ordinal, slot.slot, 'found clip; expected an unclipped draw');
-      if (slot.dark !== undefined) refuse('DARK', ordinal, slot.slot, 'found dark tint; expected light tint only');
     }
 
     // Resolve the full frame before changing any currently submitted draw data.

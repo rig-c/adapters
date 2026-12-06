@@ -137,7 +137,7 @@ async function measureArm(assets: ModelAssets, rigName: RigName, direct: boolean
       rig.position.set(60 + (i % columns + 0.5) * cellWidth, 80 + (Math.floor(i / columns) + 0.85) * cellHeight);
       rig.scale.set(scale);
       rig.play('walk', { loop: true });
-      if (direct) setDirectViewEnabled(rig, true);
+      if (direct) setDirectViewEnabled(rig, true, renderer);
     }
 
     const render = () => renderer.render({ container: stage });
