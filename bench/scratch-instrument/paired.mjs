@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { loadavg } from 'node:os';
 import { dirname, resolve } from 'node:path';
 
-const modes = ['legacy', 'gc', 'reverse-setup', 'reverse-run', 'fresh', 'repeat'];
+const modes = ['legacy', 'gc', 'reverse-setup', 'reverse-run', 'fresh', 'repeat', 'rebuild'];
 const [mode, entry, output, root = '.', api = '__bench'] = process.argv.slice(2);
 if (!modes.includes(mode) || !entry?.startsWith('/') || !output) {
   throw new Error('Usage: paired.mjs <mode> <page path> <output file> [vite root] [page API key]');
@@ -91,15 +91,17 @@ try {
     return { renderer, ua: navigator.userAgent, isolated: crossOriginIsolated };
   });
   const result = { mode, machine, started: new Date().toISOString(), loadBefore: loadavg(), skeletons: {} };
+  const sameComposition = mode === 'repeat' || mode === 'rebuild';
   for (const rig of ['spineboy', 'raptor']) {
-    if (mode === 'repeat' && rig === 'raptor') {
+    if (sameComposition && rig === 'raptor') {
       await page.close();
       page = await openPage(browser);
     }
     const record = {};
-    if (mode === 'repeat') {
+    if (sameComposition) {
       await call(page, 'setup', rig, 100, duplicates);
       record.pair = await section(page, duplicates, 90);
+      if (mode === 'rebuild') await call(page, 'setup', rig, 100, duplicates);
       record.aa = await section(page, [...duplicates].reverse(), 90);
     } else {
       await call(page, 'setup', rig, 100, staged);

@@ -20,6 +20,9 @@ and before its warm-up. `reverse-setup` reverses construction order and
 `fresh` puts the second section on a new page. `repeat` uses two copies of
 each arm, one setup per rig, two blocks of 240 measured frames with 90 warm-up
 frames before each block, and reverses the arm order between blocks.
+Use `rebuild` to repeat that procedure with a second setup on the same
+page. Rebuilding replaces the arm objects and restarts their animation
+clocks while preserving the set of arms in each block.
 
 For the repeat procedure, take the median across paired frames of the
 average of the two log ratios. Compare the two blocks in log space with the
