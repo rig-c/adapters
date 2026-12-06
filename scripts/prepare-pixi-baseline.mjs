@@ -47,7 +47,7 @@ for (const file of allowed) {
 }
 const play = resolve(root, 'node_modules/@rig-c/play/dist/index.js');
 const playPackage = JSON.parse(readFileSync(resolve(root, 'node_modules/@rig-c/play/package.json'), 'utf8'));
-if (playPackage.version !== '1.20.0') throw new Error(`BASELINE_PLAY: found ${playPackage.version}, needed 1.20.0`);
+if (playPackage.version !== '1.31.2') throw new Error(`BASELINE_PLAY: found ${playPackage.version}, needed 1.31.2`);
 const entry = resolve(out, 'entry.ts');
 writeFileSync(entry, `export { loadModel } from ${JSON.stringify(play)};\nexport { PixiRig, PixiRenderer } from './source/index.ts';\n`);
 const exports = ['ColorMatrixFilter', 'Container', 'Graphics', 'ImageSource', 'Matrix', 'Mesh', 'MeshGeometry', 'Rectangle', 'Sprite', 'Texture', 'Ticker'];
