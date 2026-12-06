@@ -350,3 +350,53 @@ Command for each row uses `PA_OUT="$OUT" PA_N=4 PA_FRAMES=5 PA_CONTROL="$CONTROL
 | `shift-views` | 1 | Refused an 8 px submitted position shift | 0.45483 / 0.42217 |
 
 The initial scratch launcher scanned unrelated entry points and hit unresolved dependency errors. It timed out before drawing. Restricting dependency discovery to the scratch entry and resolving physical package paths fixed the launcher. All admitted timings and both controls used the repaired instrument.
+
+## Follow-up with the Play #325 candidate
+
+The published STOP above stands. The follow-up uses the same instrument at `690a11604b4490dce8055b069f15fdf819b545dc`, the same fixture manifest, Pixi 8.22.0, Spine Pixi 4.3.13, and Chromium 151.0.7922.34 on Apple M4 WebGL. The candidate is the read-only Play 1.31.1 build from `5e1e277f36d1c9687fa339273d90cbc91fa58c2b`. Its executable `_play-runtime.js` SHA-256 is `43c8bd3b25128745a894e7df84fa2aa1848ea01d052214a3815a00b77bf6ce0d`. The ESM entry wrapper has the same hash as the published build. The executable runtime hash identifies the changed payload.
+
+The checkout advanced to `ea9582689ff4831433974a095ce34165e54354ba` after the first candidate launch. The first attempt at the second candidate launch stopped before Chromium because the checkout HEAD had advanced. The ESM wrapper and executable runtime at the supplied path matched their first-launch SHA-256 digests. The two later launches verified those same bytes before and after execution. The candidate was served without a rebuild.
+
+Run `PA_OUT="$OUT" PA_N=100 PA_FRAMES=240 PA_PLAY="$PLAY_ENTRY" bun bench/scratch-direct-write/driver.mjs pair` with the candidate entry for the three candidate launches and the Play 1.20.0 entry for the pinned repeat. The pinned repeat targeted raptor. The unchanged driver also emits the paired spineboy measurement. Frame ratios use paired completed-frame wall times. The kill ratio uses the existing staged official host denominator.
+
+Each follow-up launch started below 10 on the one-minute load average. Load could rise during a launch. The readings below show the changes during timing.
+
+| Launch | Rig | Launch load before → after timing | Rig load before → after timing | Kill ratio | Direct / full official frame | Direct / current frame | Direct / plain frame | Direct fill p50 (ms) | Staged official host p50 (ms) | Current retain p50 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| c1-candidate | spineboy | 4.54 → 37.65 | 4.54 → 4.18 | 2.599× (pass) | 1.598× | 0.591× | 0.594× | 0.370 | 0.238 | 0.265 |
+| c1-candidate | raptor | 4.54 → 37.65 | 4.18 → 37.65 | 0.992× (pass) | 1.106× | 0.526× | 0.548× | 0.675 | 1.560 | 0.490 |
+| b4-pinned | spineboy | 7.23 → 6.25 | 7.23 → 6.84 | 1.979× (pass) | 1.378× | 0.609× | 0.592× | 0.430 | 0.472 | 0.342 |
+| b4-pinned | raptor | 7.23 → 6.25 | 6.84 → 6.25 | 0.835× (pass) | 1.042× | 0.578× | 0.537× | 0.740 | 2.218 | 0.465 |
+| c2-candidate | spineboy | 4.23 → 3.80 | 4.23 → 3.88 | 2.350× (pass) | 1.498× | 0.588× | 0.595× | 0.435 | 0.382 | 0.315 |
+| c2-candidate | raptor | 4.23 → 3.80 | 3.88 → 3.80 | 0.777× (pass) | 1.107× | 0.544× | 0.541× | 0.443 | 1.525 | 0.305 |
+| c3-candidate | spineboy | 3.24 → 4.10 | 3.24 → 3.23 | 2.308× (pass) | 1.487× | 0.594× | 0.600× | 0.440 | 0.390 | 0.330 |
+| c3-candidate | raptor | 3.24 → 4.10 | 3.23 → 4.10 | 0.830× (pass) | 0.910× | 0.549× | 0.545× | 0.540 | 1.670 | 0.400 |
+
+| Launch | Rig | A/A host floor (current / full official / staged official) | Position max error (px) | Pixel bad ratio | Pixel content mismatch |
+| --- | --- | ---: | ---: | ---: | ---: |
+| c1-candidate | spineboy | 7.36%/2.68%/4.50% | 0.000061035 | 0.00002157 | 0.00001079 |
+| c1-candidate | raptor | 8.73%/0.92%/3.15% | 0.000061035 | 0.00000330 | 0.00000330 |
+| b4-pinned | spineboy | 17.21%/2.96%/3.24% | 0.000061035 | 0.00002157 | 0.00001079 |
+| b4-pinned | raptor | 9.22%/0.36%/2.25% | 0.000061035 | 0.00000330 | 0.00000330 |
+| c2-candidate | spineboy | 3.25%/5.81%/2.27% | 0.000061035 | 0.00002157 | 0.00001079 |
+| c2-candidate | raptor | 11.73%/1.19%/6.02% | 0.000061035 | 0.00000330 | 0.00000330 |
+| c3-candidate | spineboy | 1.01%/1.29%/1.83% | 0.000061035 | 0.00002157 | 0.00001079 |
+| c3-candidate | raptor | 4.28%/0.64%/0.00% | 0.000061035 | 0.00000330 | 0.00000330 |
+
+| Play input | Rig | Kill ratio range | Verdict by the original limit |
+| --- | --- | ---: | --- |
+| Published 1.31.1 | spineboy | 4.196–4.418× | 0/3 met the limit |
+| Published 1.31.1 | raptor | 0.817–1.121× | 3/3 met the limit |
+| Pinned 1.20.0 | spineboy | 1.979–2.133× | 4/4 met the limit |
+| Pinned 1.20.0 | raptor | 0.835–1.344× | 3/4 met the limit |
+| #325 candidate | spineboy | 2.308–2.599× | 3/3 met the limit |
+| #325 candidate | raptor | 0.777–0.992× | 3/3 met the limit |
+
+The pinned recheck provides another observation under the recorded load. The load varied between launches, so these data alone do not isolate load as the cause of the first pinned raptor miss.
+
+| Launch | Raw JSON SHA-256 | Active launch time (s) |
+| --- | --- | ---: |
+| c1-candidate | `2c0f9d70bea89b67c3934c2d5b48fb3596bcab4059349de497b77b51a944efa8` | 123 |
+| b4-pinned | `d735580063bd57a49a6de04f0c74925e4abf745b931619195eb54cbea8814c36` | 124 |
+| c2-candidate | `a80665e53756de16fea8c49d4062635c641ea52997bb9d07b1e6fa4a71fb05be` | 91 |
+| c3-candidate | `904181d16a164a116f26269366dde507e13688c9049942fd9fd585e140a81f8a` | 103 |
