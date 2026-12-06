@@ -133,7 +133,17 @@ export async function lifecycle(leak = false, dropIngress = false) {
         return ThreeRenderer.prototype.render.call(first.renderer, { ...frame, count, drawOrder });
       };
     }
+    const readback = (expected: PosedFrame) => {
+      const drawn = first.drawnFrame(), posed = first.player.posedFrame();
+      return {
+        drawnCount: drawn.order.length,
+        posedCount: posed.order.length,
+        drawnMatchesIngress: JSON.stringify(drawn) === captured.at(-1),
+        poseMatchesBare: JSON.stringify(posed) === JSON.stringify(expected),
+      };
+    };
     first.seek(0); const getterIngress = JSON.stringify(first.drawnFrame()) === JSON.stringify(bare.posedFrame());
+    const seekReadback = dropIngress ? readback(bare.posedFrame()) : undefined;
     const ingress = captured.at(-1) === JSON.stringify(bare.posedFrame());
     const hidden = first.drawnFrame().order[0].slot; const filter = (slot: string) => slot !== hidden;
     const boundsEqual = JSON.stringify(first.bounds()) === JSON.stringify(bare.bounds());
@@ -142,6 +152,7 @@ export async function lifecycle(leak = false, dropIngress = false) {
     let ingressUpdates = true;
     for (let i = 0; i < 300; i++) { first.update(1 / 60); bare.advance(1 / 60); ingressUpdates &&= captured.at(-1) === JSON.stringify(bare.posedFrame()); }
     const updates = JSON.stringify(first.drawnFrame()) === JSON.stringify(bare.posedFrame()), time = first.time, bareTime = bare.time;
+    const updateReadback = dropIngress ? readback(bare.posedFrame()) : undefined;
     renderer.render(scene, camera); observed.reset(); const counter = first.renderer.geometryUploadCount;
     first.timescale = 0; const heldFrame = JSON.stringify(first.drawnFrame());
     for (let i = 0; i < 20; i++) { first.update(1 / 60); renderer.render(scene, camera); }
@@ -169,7 +180,7 @@ export async function lifecycle(leak = false, dropIngress = false) {
       const handles = [...fresh.pageImages.keys()].map((name) => bad.renderer.getPageTexture(name)).filter((texture) => texture !== undefined).map((texture) => (renderer.properties.get(texture) as { __webglTexture?: WebGLTexture }).__webglTexture).filter((handle): handle is WebGLTexture => handle !== undefined);
       const beforeLeak = getLivePageTextureCount(); bad.renderer.releasePageTexturesOnDispose = false; bad.destroy(); leakDetected = getLivePageTextureCount() === beforeLeak && beforeLeak > 0 && handles.length > 0 && handles.every((handle) => renderer.getContext().isTexture(handle));
     }
-    return { ingress, getterIngress, ingressUpdates, capturedFrames: captured.length, survivorsUnchanged, survivorDrawn, survivingTexturesLive, survivingTexturesLiveBeforeDraw, boundsEqual, filterEqual, updates, time, bareTime, dt: 1 / 60, n: 300, timescale: 0.75, distinct, initial, held, heldCounters, heldEqual, refsBefore, refsOne, refsFinal: images.map(getPageRefCount), afterOne, final, allDestroyed: rigs.every((r) => r.resourceCounts().meshes === 0), texturesDeleted: textureHandles.filter(Boolean).every((t) => !renderer.getContext().isTexture(t!)), textureHandles: textureHandles.filter(Boolean).length, survivors: survivorFrames.length, livePages: getLivePageTextureCount(), leakDetected };
+    return { ingress, getterIngress, ingressUpdates, seekReadback, updateReadback, capturedFrames: captured.length, survivorsUnchanged, survivorDrawn, survivingTexturesLive, survivingTexturesLiveBeforeDraw, boundsEqual, filterEqual, updates, time, bareTime, dt: 1 / 60, n: 300, timescale: 0.75, distinct, initial, held, heldCounters, heldEqual, refsBefore, refsOne, refsFinal: images.map(getPageRefCount), afterOne, final, allDestroyed: rigs.every((r) => r.resourceCounts().meshes === 0), texturesDeleted: textureHandles.filter(Boolean).every((t) => !renderer.getContext().isTexture(t!)), textureHandles: textureHandles.filter(Boolean).length, survivors: survivorFrames.length, livePages: getLivePageTextureCount(), leakDetected };
   } finally { for (const rig of rigs) rig.destroy(); bare?.dispose(); restoreIngress(); observed.restore(); }
 }
 

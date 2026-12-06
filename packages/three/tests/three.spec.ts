@@ -100,8 +100,15 @@ test('deterministic Three demo exposes fixed query time, instances and native pe
   await page.locator('#view').selectOption('orthographic'); expect(await page.evaluate(() => window.threeDemoState.view)).toBe('orthographic'); await page.screenshot({ path: info.outputPath('three-orthographic-demo.png'), fullPage: true });
 });
 
-test('a ThreeRig ingress drop-slot mutant is red even while its frame getter stays correct', async ({ page }) => {
-  await open(page); const r = await page.evaluate(() => window.threeHarness.lifecycle(false, true)); console.log('[three:ingress-mutant]', JSON.stringify({ actualIngress: r.ingress, actualUpdates: r.ingressUpdates, getter: r.getterIngress, updateGetter: r.updates })); expect(r.getterIngress).toBe(true); expect(r.updates).toBe(true); expect(r.ingress).toBe(false); expect(r.ingressUpdates).toBe(false);
+test('a ThreeRig ingress drop-slot mutant changes the last draw while the player pose stays correct', async ({ page }) => {
+  await open(page);
+  const r = await page.evaluate(() => window.threeHarness.lifecycle(false, true));
+  console.log('[three:ingress-mutant]', JSON.stringify({ ingress: r.ingress, ingressUpdates: r.ingressUpdates, seek: r.seekReadback, update: r.updateReadback }));
+  expect(r.ingress).toBe(false);
+  expect(r.ingressUpdates).toBe(false);
+  const expected = { drawnCount: 16, posedCount: 17, drawnMatchesIngress: true, poseMatchesBare: true };
+  expect(r.seekReadback).toEqual(expected);
+  expect(r.updateReadback).toEqual(expected);
 });
 
 test('fresh development server resolves Three source with no dist artifacts', async ({ page }) => {
