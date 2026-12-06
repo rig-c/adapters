@@ -37,6 +37,7 @@ function getAssets(name: string, pma = false, mixedBlends = false): Promise<Mode
         if (pma) for (const page of model.pages) page.pma = true;
         if (mixedBlends) {
           for (const slot of model.slots) {
+            if (slot.name === 'halo') slot.blend = 'normal';
             if (slot.name === 'body') slot.blend = 'multiply';
             if (slot.name === 'core') slot.blend = 'screen';
           }
@@ -335,6 +336,7 @@ async function sample(options: SampleOptions) {
 
     const before = directViewCounts();
     const direct = makeRig(directStage, assets);
+    playSeek(direct, animation, 0);
     const initiallyDefault = children(direct);
     setDirectViewEnabled(direct, true);
     direct.play(animation, { loop: false });
@@ -486,24 +488,26 @@ async function contextRestore(stale: boolean) {
   const rig = makeRig(stage, assets);
   const nextStage = new Container();
   const next = makeRig(nextStage, assets);
+  let renderer: WebGLRenderer | undefined;
   try {
     playSeek(next, 'wave', 0.5);
     const expected = next.posedFrame();
     const bounds = viewport(expected);
-    const renderer = await getWebGL(bounds.width, bounds.height);
+    renderer = await createWebGL(bounds.width, bounds.height);
     const context = renderer.gl.getExtension('WEBGL_lose_context');
     if (!context) return { status: 'SKIP' as const, reason: 'WEBGL_lose_context unavailable' };
+    document.body.appendChild(renderer.canvas);
     stage.position.set(-bounds.x, bounds.y + bounds.height);
     nextStage.position.copyFrom(stage.position);
     setDirectViewEnabled(rig, true);
     playSeek(rig, 'wave', 0);
     const initial = read(renderer, stage);
     const lostEvent = waitEvent(renderer.canvas, 'webglcontextlost');
-    context.loseContext();
+    const restoredEvent = waitEvent(renderer.canvas, 'webglcontextrestored');
+    // Pixi schedules the real extension restore after the loss event dispatch.
+    renderer.context.forceContextLoss();
     await lostEvent;
     const lost = renderer.gl.isContextLost();
-    const restoredEvent = waitEvent(renderer.canvas, 'webglcontextrestored');
-    context.restoreContext();
     await restoredEvent;
     const restored = !renderer.gl.isContextLost();
     if (!stale) rig.seek(0.5);
@@ -521,6 +525,10 @@ async function contextRestore(stale: boolean) {
   } finally {
     nextStage.destroy({ children: true });
     stage.destroy({ children: true });
+    if (renderer) {
+      renderer.canvas.remove();
+      renderer.destroy();
+    }
   }
 }
 

@@ -63,7 +63,7 @@ test.describe('Pixi direct view (#147)', () => {
         const metrics = await picture(page, canvasPng, directPng);
         const pairedPicture = await picture(page, currentPng, directPng);
         console.log(`[direct:${info.project.name}] ${name}@${time} ${JSON.stringify({ ...receipt, metrics, pairedPicture })}`);
-        expect.soft(receipt.initiallyDefault, 'constructor remains on the default path').toBeGreaterThan(0);
+        expect.soft(receipt.initiallyDefault, 'first animation draw uses the default path').toBeGreaterThan(0);
         expect.soft(receipt.directChildren, 'no per-slot Sprite/Mesh on the direct path').toBe(0);
         expect.soft(receipt.viewsAdded, 'direct view actually attached').toBe(1);
         expect.soft(receipt.coverage.slots).toBeGreaterThan(0);
