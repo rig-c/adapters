@@ -17,6 +17,16 @@ async function open(page: Page) {
   await page.waitForFunction(() => Boolean(window.phaserLiveHarness));
 }
 
+test('unseeded retained frames preserve the JSON key order of keyed dark tint', async ({ page }) => {
+  await open(page);
+  const rows = await page.evaluate(() => window.phaserLiveHarness.retainedDarkOrder());
+  for (const row of rows) {
+    console.log('[phaser:retained-dark-order]', JSON.stringify(row));
+    expect(row.darkKinds).toEqual(['region', 'mesh']);
+    expect(row.byteEqual).toBe(true);
+  }
+});
+
 test('Phaser #19 bar 1: PhaserRig drawn frame and ingress frame are byte-equal (JSON) to bare RigPlayer.posedFrame() across all rigs, with mutant', async ({ page }, info) => {
   await open(page);
   for (const { rig, animation } of RIGS) {

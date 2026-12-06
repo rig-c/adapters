@@ -168,6 +168,8 @@ function templateFromAttachment(a: LiveAttachment): PosedSlot {
     z: a.slotIndex,
     blend: a.blend,
     tint: [1, 1, 1, 1] as [number, number, number, number],
+    // Reserve the snapshot's key position even when the first row has no dark tint.
+    dark: undefined,
   };
   return a.kind === 'region'
     ? {

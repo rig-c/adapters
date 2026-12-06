@@ -16,6 +16,28 @@ function pixels(game: Phaser.Game): number {
 }
 function bare(assets: ModelAssets) { return new RigPlayer(document.createElement('div'), assets, { mode: 'canvas' }); }
 
+export async function retainedDarkOrder() {
+  const player = bare(await assetsFor('duo'));
+  const retained = new RetainedRuntimeFrame('PhaserRig');
+  try {
+    player.play('shift');
+    return [0, 0.5].map(time => {
+      player.seek(time);
+      const expected = player.posedFrame();
+      retained.capture(player.liveFrame());
+      const actual = retained.snapshot();
+      return {
+        time,
+        poser: player.poser,
+        darkKinds: expected.order.filter(slot => slot.dark !== undefined).map(slot => slot.kind),
+        actualKeys: actual.order.map(slot => Object.keys(slot)),
+        expectedKeys: expected.order.map(slot => Object.keys(slot)),
+        byteEqual: same(actual, expected),
+      };
+    });
+  } finally { player.dispose(); }
+}
+
 export async function parity(rigName: string, animation: string, time: number, mutant = false) {
   const assets = await assetsFor(rigName), { scene } = await gameFor();
   const rig = new PhaserRig(scene, assets, { autoUpdate: false }), player = bare(assets);
