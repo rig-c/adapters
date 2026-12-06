@@ -46,7 +46,13 @@ export default defineConfig(({ command }) => {
     ],
     build: {
       rollupOptions: {
-        input: { main: 'index.html', threeDemo: 'three-demo.html', ...examples, ...harnesses },
+        input: {
+          main: 'index.html',
+          threeDemo: 'three-demo.html',
+          pixiDirectView: 'packages/pixi/tests/direct-view.html',
+          ...examples,
+          ...harnesses,
+        },
       },
     },
   };
