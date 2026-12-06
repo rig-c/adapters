@@ -346,11 +346,6 @@ interface PackedView {
 const instructionOwners = new WeakMap<Pixi.InstructionSet, DirectPipe>();
 
 class DirectPipe implements Pixi.RenderPipe<DirectView> {
-  static readonly extension = {
-    type: Pixi.ExtensionType.WebGLPipes,
-    name: pipeId,
-  };
-
   private readonly submissions = new WeakMap<Pixi.InstructionSet, WeakMap<DirectView, PackedView>>();
   private readonly instructionSets = new Map<number, WeakRef<Pixi.InstructionSet>>();
   private destroyed = false;
@@ -453,7 +448,7 @@ function directPipeFor(renderer: Pixi.Renderer): DirectPipe {
   assertDirectRenderer(renderer.type, pixiVersion);
   const webgl = renderer as Pixi.WebGLRenderer;
   const renderPipes = webgl.renderPipes as typeof webgl.renderPipes & { rigDirect?: DirectPipe };
-  // An application can import the adapter after initializing its WebGL renderer.
+  // Only a switched view reaching this renderer needs a pipe.
   if (!renderPipes.rigDirect) {
     const pipe = new DirectPipe(webgl);
     renderPipes.rigDirect = pipe;
@@ -461,5 +456,3 @@ function directPipeFor(renderer: Pixi.Renderer): DirectPipe {
   }
   return renderPipes.rigDirect;
 }
-
-if (DirectViewClass) Pixi.extensions.add(DirectPipe);

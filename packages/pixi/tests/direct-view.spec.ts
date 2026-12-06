@@ -138,6 +138,14 @@ test.describe('Pixi direct view (#147)', () => {
     });
   }
 
+  test('bar 7: a default WebGL renderer has no direct pipe before or after drawing', async ({ page }, info) => {
+    const footprint = await page.evaluate(() => window.rigAdaptersDirectViewHarness.defaultPipeFootprint());
+    console.log(`[direct:${info.project.name}] default pipe footprint ${JSON.stringify(footprint)}`);
+    expect(footprint.draws).toBeGreaterThan(0);
+    expect.soft(footprint.afterInit, 'default renderer initialization').toBe('undefined');
+    expect.soft(footprint.afterDefaultDraw, 'default rig submission').toBe('undefined');
+  });
+
   test('bar 5: 100 cycle resource baselines with resident direct and default rigs', async ({ page }, info) => {
     for (const leak of [false, true]) {
       const result = await page.evaluate(value => window.rigAdaptersDirectViewHarness.lifecycle(value), leak);
@@ -145,14 +153,14 @@ test.describe('Pixi direct view (#147)', () => {
       expect.soft(result.cycles).toBe(100);
       expect.soft(result.defaultChildren).toBeGreaterThan(0);
       expect.soft(result.anchored.views).toBe(result.countsBefore.views + 1);
-      expect.soft(result.ready.pipes).toBe(result.countsBefore.pipes + 1);
-      expect.soft(result.anchored.pipes).toBe(result.ready.pipes);
+      expect.soft(result.ready.pipes).toBe(result.countsBefore.pipes);
+      expect.soft(result.anchored.pipes).toBe(result.ready.pipes + 1);
       expect.soft(result.anchored.pages).toBeGreaterThan(result.countsBefore.pages);
       expect.soft(result.peaks.views).toBe(result.anchored.views + 1);
       expect.soft(result.peakRefs).toBeGreaterThan(result.refs);
       expect.soft(result.keeperRefs).toBe(1);
       expect.soft(result.afterAnchor.views).toBe(result.countsBefore.views);
-      expect.soft(result.afterRigs).toEqual(result.ready);
+      expect.soft(result.afterRigs).toEqual({ ...result.ready, pipes: result.anchored.pipes });
       expect.soft(result.after).toEqual(result.countsBefore);
       expect.soft(result.isolated).toBe(true);
       expect.soft(result.keeperIntact).toBe(true);

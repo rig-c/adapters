@@ -403,6 +403,26 @@ function resources() {
   return { ...directViewCounts(), pages: getLivePageTextureCount() };
 }
 
+async function defaultPipeFootprint() {
+  const assets = await getAssets('walk');
+  const renderer = await createWebGL(128, 128);
+  const stage = new Container();
+  const directPipe = () => typeof Reflect.get(renderer.renderPipes, 'rigDirect');
+  try {
+    const afterInit = directPipe();
+    const rig = makeRig(stage, assets);
+    playSeek(rig, 'walk', 0.5);
+    const submitted = read(renderer, stage);
+    return { afterInit, afterDefaultDraw: directPipe(), draws: submitted.draws };
+  } finally {
+    try {
+      stage.destroy({ children: true });
+    } finally {
+      renderer.destroy();
+    }
+  }
+}
+
 async function lifecycle(leak: boolean) {
   const assets = await getAssets('walk');
   const countsBefore = resources();
@@ -612,7 +632,7 @@ async function refusal(kind: Refusal, bypass: boolean) {
   }
 }
 
-const harness = { sample, lifecycle, contextRestore, reconfigure, refusal, directViewCounters };
+const harness = { sample, defaultPipeFootprint, lifecycle, contextRestore, reconfigure, refusal, directViewCounters };
 declare global {
   interface Window {
     rigAdaptersDirectViewHarness: typeof harness;
