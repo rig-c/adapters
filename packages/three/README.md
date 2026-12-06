@@ -50,7 +50,7 @@ requestAnimationFrame(frame);
 ```
 
 Use the model document and image pages from `rigc build`, unchanged. Tested with
-Three.js **0.186.1** and play **1.20.0** (`@rig-c/play >=1.20.0 <2`). The API is 0.x. See [`packages/three` in the repository](https://github.com/rig-c/adapters/tree/main/packages/three) for source and parity tests.
+Three.js **0.186.1** and play **1.31.2** (`@rig-c/play >=1.20.0 <2`). The API is 0.x. See [`packages/three` in the repository](https://github.com/rig-c/adapters/tree/main/packages/three) for source and parity tests.
 
 ## Live object
 

@@ -7,7 +7,7 @@
       "dependencies": {
         "@rig-c/phaser": "workspace:*",
         "@rig-c/pixi": "workspace:*",
-        "@rig-c/play": "1.20.0",
+        "@rig-c/play": "1.31.2",
         "@rig-c/three": "workspace:*",
         "phaser": "4.2.1",
         "pixi.js": "8.22.0",
@@ -178,7 +178,7 @@
 
     "@rig-c/pixi": ["@rig-c/pixi@workspace:packages/pixi"],
 
-    "@rig-c/play": ["@rig-c/play@1.20.0", "", {}, "sha512-2U1ze8Jy3SZPi0k5Ool6zIhfwp5c5GCabwJfw0FPeDDwfNSgnUapXhhnsPncFwWNOGlwose70JruxQ4MpYXB6Q=="],
+    "@rig-c/play": ["@rig-c/play@1.31.2", "", {}, "sha512-NvWVqnSwOdBV40gzJOoyWSgVec0gzlWx5PM+ZaEfPyMo+HfOm0Zet49Gx4oPPdou2k3rKcjUZO4vwvCMxJOM2Q=="],
 
     "@rig-c/three": ["@rig-c/three@workspace:packages/three"],
 
