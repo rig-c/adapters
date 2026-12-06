@@ -428,7 +428,7 @@ export class ThreeRig extends Group {
     this.active();
     if ('order' in frame) {
       this.renderer.render(frame);
-      this.lastFrame = frame;
+      this.lastFrame = null;
       return;
     }
     if (frame.generation !== this.player.generation) {
