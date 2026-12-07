@@ -50,5 +50,6 @@ bun run bench -- --smoke --json
 ## Where further rules live
 
 - [AGENTS.md](AGENTS.md) — oracle contract, measurement and mutant rules, and code review criteria.
+- [Pixi direct view](docs/PIXI_DIRECT_VIEW.md) — internal switch, frame routing, and browser coverage.
 - [README.md](README.md) — package overview and quick-start examples.
 - [NOTICE](NOTICE) and [LICENSE](LICENSE) — attribution and MIT licence terms.
