@@ -35,6 +35,7 @@ jobs:
       - run: bun run lint
       - run: bun run check:packages
       - run: bun run fetch-assets
+      - run: bun test scripts/
       - name: Check bundled Playwright browsers and rejection controls
         run: bun scripts/check-playwright-image.mjs
       - run: bun run check:release
