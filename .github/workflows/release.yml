@@ -74,7 +74,32 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/release-plan.mjs --execute
+  smoke:
+    needs: [plan, publish]
+    if: needs.plan.outputs.packages != '[]' && vars.ADAPTERS_PUBLISH_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.plan.outputs.packages) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.package.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org
+      - run: bun install --frozen-lockfile
       - name: Install Playwright Chromium for post-publish smoke
         run: bunx --no-install playwright install --with-deps chromium
       - name: Run install smoke against the published version
-        run: bun scripts/install-smoke.mjs --spec "${{ matrix.package.name }}@${{ matrix.package.version }}"
+        env:
+          SMOKE_NAME: ${{ matrix.package.name }}
+          SMOKE_VERSION: ${{ matrix.package.version }}
+        run: bun scripts/install-smoke.mjs --spec "$SMOKE_NAME@$SMOKE_VERSION"
