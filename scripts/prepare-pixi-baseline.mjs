@@ -17,6 +17,11 @@ if (!args.includes('--commit') || !/^[a-f0-9]{40}$/.test(commit ?? '') || !args.
     !/^[a-f0-9]{64}$/.test(pixiHash ?? '') || !/^[a-f0-9]{64}$/.test(indexHash ?? '')) {
   throw new Error('BASELINE_ARGUMENTS: --commit, --out, --pixi-sha256 and --index-sha256 are required');
 }
+// The contents API allows 60 unauthenticated calls per hour per IP, shared by
+// every job on a runner; CI must authenticate. A local run may go without.
+const token = process.env.GITHUB_TOKEN ?? '';
+if (process.env.CI === 'true' && token === '') throw new Error('BASELINE_TOKEN: GITHUB_TOKEN is required in CI for the contents API');
+const headers = { Accept: 'application/vnd.github+json', ...(token === '' ? {} : { Authorization: `Bearer ${token}` }) };
 const out = resolve(output);
 if (out === root || out.startsWith(`${root}/`)) throw new Error('BASELINE_OUTPUT: output must be outside the worktree');
 mkdirSync(resolve(out, 'source'), { recursive: true });
@@ -25,7 +30,7 @@ const files = [];
 for (const [name, expected] of [['pixi', pixiHash], ['index', indexHash], ...(liveHash ? [['live', liveHash]] : [])]) {
   const path = `packages/pixi/src/${name}.ts`;
   const response = await fetch(`https://api.github.com/repos/rig-c/adapters/contents/${path}?ref=${commit}`, {
-    headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(30000),
+    headers, signal: AbortSignal.timeout(30000),
   });
   if (!response.ok) throw new Error(`BASELINE_FETCH: ${path} returned HTTP ${response.status}`);
   const item = await response.json();
