@@ -41,6 +41,8 @@ jobs:
       - run: bun scripts/check-host-scaffold.mjs
       - run: bun run smoke
       - name: Prepare immutable Pixi origin baseline
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           bun scripts/prepare-pixi-baseline.mjs \
             --commit 78e696b41fc07552a4861dde84cd8c85148cb8c4 \
