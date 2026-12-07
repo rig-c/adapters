@@ -74,3 +74,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/release-plan.mjs --execute
+      - name: Install Playwright Chromium for post-publish smoke
+        run: bunx --no-install playwright install --with-deps chromium
+      - name: Run install smoke against the published version
+        run: bun scripts/install-smoke.mjs --spec "${{ matrix.package.name }}@${{ matrix.package.version }}"

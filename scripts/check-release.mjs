@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parse } from 'yaml';
 import { root, publishable } from './workspaces.mjs';
 import { assertPublicationEnvironment, releasePlan, tagTarget, validateRelease } from './release-plan.mjs';
+import { parseSmokeArgs, parseSpec, readInstalledMetadata, waitForRegistry } from './install-smoke.mjs';
 
 const ci = parse(readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8'));
 const release = parse(readFileSync(join(root, '.github/workflows/release.yml'), 'utf8'));
@@ -19,7 +20,11 @@ function assertPublicationWorkflow(workflow) {
   assert.equal(workflow.permissions['id-token'], undefined, 'RELEASE_OIDC_SCOPE: no global OIDC');
   const publish = workflow.jobs.publish;
   assert(publish.steps.some((step) => step.uses?.startsWith('actions/checkout@') && step.with?.ref === '${{ matrix.package.sha }}'), 'RELEASE_CHECKOUT: validated immutable commit required');
-  assert(publish.steps.at(-1).run === 'bun scripts/release-plan.mjs --execute', 'RELEASE_EXECUTOR: guarded selector must publish');
+  const publishStepIndex = publish.steps.findIndex((step) => step.run === 'bun scripts/release-plan.mjs --execute');
+  assert(publishStepIndex !== -1, 'RELEASE_EXECUTOR: guarded selector must publish');
+  const postPublishSteps = publish.steps.slice(publishStepIndex + 1);
+  assert(postPublishSteps.some((step) => step.run?.includes('playwright install') && step.run?.includes('chromium')), 'RELEASE_SMOKE_BROWSER: post-publish smoke must install Playwright Chromium');
+  assert(postPublishSteps.some((step) => step.run === 'bun scripts/install-smoke.mjs --spec "${{ matrix.package.name }}@${{ matrix.package.version }}"'), 'RELEASE_SMOKE: post-publish smoke must run against the published matrix spec');
   assert.equal(publish.if.includes("vars.ADAPTERS_PUBLISH_ENABLED == 'true'"), true, 'RELEASE_GATE: owner enable required');
   assert.equal(publish.strategy.matrix.package.includes('needs.plan.outputs.packages'), true, 'RELEASE_MATRIX: published packages must come from the dynamic plan');
   assert.equal(publish.permissions['id-token'], 'write', 'RELEASE_PROVENANCE: id-token permission absent');
@@ -72,12 +77,14 @@ for (const [name, mutate, refusal] of [
   ['global OIDC', (workflow) => { workflow.permissions['id-token'] = 'write'; }, /RELEASE_OIDC_SCOPE/],
   ['plan OIDC', (workflow) => { workflow.jobs.plan.permissions = { 'id-token': 'write' }; }, /RELEASE_OIDC_SCOPE/],
   ['mutable checkout', (workflow) => { workflow.jobs.publish.steps[0].with.ref = 'main'; }, /RELEASE_CHECKOUT/],
-  ['unguarded executor', (workflow) => { workflow.jobs.publish.steps.at(-1).run = 'npm publish'; }, /RELEASE_EXECUTOR/],
+  ['unguarded executor', (workflow) => { workflow.jobs.publish.steps.find((step) => step.run === 'bun scripts/release-plan.mjs --execute').run = 'npm publish'; }, /RELEASE_EXECUTOR/],
+  ['missing post-publish browser', (workflow) => { workflow.jobs.publish.steps = workflow.jobs.publish.steps.filter((step) => !step.run?.includes('playwright install')); }, /RELEASE_SMOKE_BROWSER/],
+  ['missing post-publish smoke', (workflow) => { workflow.jobs.publish.steps = workflow.jobs.publish.steps.filter((step) => !step.run?.includes('scripts/install-smoke.mjs --spec')); }, /RELEASE_SMOKE/],
   ['owner gate removal', (workflow) => { workflow.jobs.publish.if = "needs.plan.outputs.packages != '[]'"; }, /RELEASE_GATE/],
   ['OIDC permission removal', (workflow) => { delete workflow.jobs.publish.permissions['id-token']; }, /RELEASE_PROVENANCE/],
   ['self-hosted runner', (workflow) => { workflow.jobs.publish['runs-on'] = 'self-hosted'; }, /RELEASE_RUNNER/],
   ['npm downgrade', (workflow) => { workflow.jobs.publish.steps.find((step) => step.run?.includes('npm install -g')).run = 'npm install -g npm@10'; }, /RELEASE_NPM/],
-  ['token dependency', (workflow) => { workflow.jobs.publish.steps.at(-1).env.NODE_AUTH_TOKEN = '${{ secrets.NPM_TOKEN }}'; }, /RELEASE_TOKEN/],
+  ['token dependency', (workflow) => { workflow.jobs.publish.steps.find((step) => step.run === 'bun scripts/release-plan.mjs --execute').env.NODE_AUTH_TOKEN = '${{ secrets.NPM_TOKEN }}'; }, /RELEASE_TOKEN/],
 ]) {
   const mutant = structuredClone(release);
   mutate(mutant);
@@ -157,3 +164,89 @@ for (const tool of ['git', 'gh']) assert.throws(() => validateRelease(context, r
 }), /RELEASE_TAG_UNRESOLVED/);
 assert.throws(() => tagTarget({ ...context, GITHUB_EVENT_NAME: 'pull_request' }), /RELEASE_REF_NOT_TAG/);
 console.log('RELEASE_SELECTION: three hosts push/recovery accepted; 16 adversarial inputs refused; PASS');
+
+const publishablePkgs = publishable();
+const packParsed = parseSmokeArgs([], publishablePkgs);
+assert.equal(packParsed.mode, 'pack');
+assert.equal(packParsed.targets.length, publishablePkgs.length);
+const specParsed = parseSmokeArgs(['--spec', '@rig-c/pixi@0.2.0'], publishablePkgs);
+assert.equal(specParsed.mode, 'spec');
+assert.equal(specParsed.targets.length, 1);
+assert.equal(specParsed.targets[0].pkg.name, '@rig-c/pixi');
+assert.equal(specParsed.targets[0].spec, '@rig-c/pixi@0.2.0');
+assert.equal(parseSmokeArgs(['--spec=@rig-c/three@0.2.0'], publishablePkgs).targets[0].pkg.name, '@rig-c/three');
+for (const [badSpec, refusal] of [
+  ['', /SMOKE_SPEC_FORM/],
+  ['@rig-c/pixi', /SMOKE_SPEC_FORM/],
+  ['@rig-c/pixi@', /SMOKE_SPEC_FORM/],
+  ['@rig-c/pixi@latest', /SMOKE_SPEC_FORM/],
+  ['@rig-c/pixi@01.2.0', /SMOKE_SPEC_FORM/],
+  ['not a spec', /SMOKE_SPEC_FORM/],
+  ['@rig-c/adapters-shared@0.1.0', /SMOKE_SPEC_PACKAGE/],
+  ['@rig-c/unknown@0.2.0', /SMOKE_SPEC_PACKAGE/],
+  ['lodash@4.17.21', /SMOKE_SPEC_PACKAGE/],
+]) assert.throws(() => parseSpec(badSpec, publishablePkgs), refusal);
+for (const [badArgv, refusal] of [
+  [['--spec'], /SMOKE_SPEC_FORM/],
+  [['--spec', '--other'], /SMOKE_SPEC_FORM/],
+  [['--spec', '@rig-c/pixi@0.2.0', '--spec', '@rig-c/three@0.2.0'], /SMOKE_ARGS/],
+  [['--spec=@rig-c/pixi@0.2.0', '--spec=@rig-c/three@0.2.0'], /SMOKE_ARGS/],
+  [['--unknown'], /SMOKE_ARGS/],
+]) assert.throws(() => parseSmokeArgs(badArgv, publishablePkgs), refusal);
+
+let attempts = 0;
+let sleeps = 0;
+const waited = await waitForRegistry('@rig-c/pixi@0.2.0', '0.2.0', {
+  maxAttempts: 4,
+  intervalMs: 1,
+  sleep: async () => { sleeps++; },
+  view: () => {
+    attempts++;
+    if (attempts < 3) throw new Error('E404');
+    return '0.2.0\n';
+  },
+});
+assert.equal(waited, '0.2.0');
+assert.equal(attempts, 3);
+assert.equal(sleeps, 2);
+await assert.rejects(
+  () => waitForRegistry('@rig-c/pixi@99.99.99', '99.99.99', {
+    maxAttempts: 3,
+    intervalMs: 1,
+    sleep: async () => {},
+    view: () => { throw new Error('E404'); },
+  }),
+  /SMOKE_REGISTRY_TIMEOUT/,
+);
+await assert.rejects(
+  () => waitForRegistry('@rig-c/pixi@99.99.99', '99.99.99', {
+    maxAttempts: 2,
+    intervalMs: 1,
+    sleep: async () => {},
+    view: () => '',
+  }),
+  /SMOKE_REGISTRY_TIMEOUT/,
+);
+
+const installedFixture = mkdtempSync(join(tmpdir(), 'adapters-smoke-installed-'));
+try {
+  const pkgRoot = join(installedFixture, 'node_modules', '@rig-c', 'pixi');
+  mkdirSync(join(pkgRoot, 'dist'), { recursive: true });
+  writeFileSync(join(pkgRoot, 'package.json'), JSON.stringify({
+    name: '@rig-c/pixi',
+    version: '0.2.0',
+    exports: { '.': { types: './dist/index.d.ts', import: './dist/index.js' } },
+  }));
+  writeFileSync(join(pkgRoot, 'dist', 'index.d.ts'), 'export type PixiRig = unknown;\n');
+  const meta = readInstalledMetadata(installedFixture, '@rig-c/pixi', '0.2.0');
+  assert.equal(meta.installedPkg.version, '0.2.0');
+  assert.match(meta.declaration, /PixiRig/);
+  assert.throws(() => readInstalledMetadata(installedFixture, '@rig-c/pixi', '0.3.0'), /INSTALL_VERSION/);
+  rmSync(join(pkgRoot, 'dist', 'index.d.ts'));
+  assert.throws(() => readInstalledMetadata(installedFixture, '@rig-c/pixi', '0.2.0'), /INSTALL_TYPES/);
+  rmSync(join(pkgRoot, 'package.json'));
+  assert.throws(() => readInstalledMetadata(installedFixture, '@rig-c/pixi', '0.2.0'), /INSTALL_PATH/);
+} finally {
+  rmSync(installedFixture, { recursive: true, force: true });
+}
+console.log('RELEASE_SMOKE_SPEC: single-package --spec parsing, 14 refusals, bounded registry wait/timeout, and installed-path metadata checks; PASS');
