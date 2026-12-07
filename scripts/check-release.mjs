@@ -31,18 +31,6 @@ function assertPublicationWorkflow(workflow) {
   assert(publish.steps.some((step) => step.uses?.startsWith('actions/setup-node@') && step.with['node-version'] === '22'), 'RELEASE_NODE: Node 22 setup absent');
   assert(publish.steps.some((step) => step.run?.includes('npm install -g npm@12.2.2')), 'RELEASE_NPM: trusted publishing requires npm 12.2.2');
   assert.doesNotMatch(JSON.stringify(publish), /NPM_TOKEN|NODE_AUTH_TOKEN/, 'RELEASE_TOKEN: publication must not depend on npm token secrets');
-  const smoke = workflow.jobs.smoke;
-  assert(smoke, 'RELEASE_SMOKE: post-publish smoke job required');
-  assert(Array.isArray(smoke.needs) && smoke.needs.includes('plan') && smoke.needs.includes('publish'), 'RELEASE_SMOKE: smoke job must depend on plan and publish');
-  assert.equal(smoke.permissions?.['id-token'], undefined, 'RELEASE_SMOKE_ISOLATION: smoke job must not request id-token permission');
-  assert.equal(smoke.environment, undefined, 'RELEASE_SMOKE_ISOLATION: smoke job must not use an environment');
-  assert(smoke.steps.some((step) => step.run?.includes('playwright install') && step.run?.includes('chromium')), 'RELEASE_SMOKE_BROWSER: smoke job must install Playwright Chromium');
-  const smokeStep = smoke.steps.find((step) => step.run?.includes('scripts/install-smoke.mjs') && step.run?.includes('--spec'));
-  assert(smokeStep, 'RELEASE_SMOKE: smoke job must run install-smoke with --spec');
-  assert(!smokeStep.run.includes('${{'), 'RELEASE_SMOKE: smoke run command must not interpolate GitHub expressions');
-  assert.equal(smokeStep.env?.SMOKE_NAME, '${{ matrix.package.name }}', 'RELEASE_SMOKE: smoke job must pass matrix.package.name via env');
-  assert.equal(smokeStep.env?.SMOKE_VERSION, '${{ matrix.package.version }}', 'RELEASE_SMOKE: smoke job must pass matrix.package.version via env');
-  assert.equal(smokeStep.run, 'bun scripts/install-smoke.mjs --spec "$SMOKE_NAME@$SMOKE_VERSION"', 'RELEASE_SMOKE: smoke job must pass "$SMOKE_NAME@$SMOKE_VERSION" to --spec');
 }
 assertPublicationWorkflow(release);
 function assertReleaseCI(workflow) {
@@ -89,12 +77,6 @@ for (const [name, mutate, refusal] of [
   ['mutable checkout', (workflow) => { workflow.jobs.publish.steps[0].with.ref = 'main'; }, /RELEASE_CHECKOUT/],
   ['unguarded executor', (workflow) => { workflow.jobs.publish.steps.find((step) => step.run === 'bun scripts/release-plan.mjs --execute').run = 'npm publish'; }, /RELEASE_EXECUTOR/],
   ['step after publish', (workflow) => { workflow.jobs.publish.steps.push({ name: 'Extra step', run: 'echo extra' }); }, /RELEASE_PUBLISH_TAIL/],
-  ['smoke job id-token write', (workflow) => { workflow.jobs.smoke.permissions['id-token'] = 'write'; }, /RELEASE_OIDC_SCOPE/],
-  ['smoke job id-token read', (workflow) => { workflow.jobs.smoke.permissions['id-token'] = 'read'; }, /RELEASE_SMOKE_ISOLATION/],
-  ['smoke job environment', (workflow) => { workflow.jobs.smoke.environment = 'npm'; }, /RELEASE_SMOKE_ISOLATION/],
-  ['missing post-publish browser', (workflow) => { workflow.jobs.smoke.steps = workflow.jobs.smoke.steps.filter((step) => !step.run?.includes('playwright install')); }, /RELEASE_SMOKE_BROWSER/],
-  ['missing post-publish smoke', (workflow) => { workflow.jobs.smoke.steps = workflow.jobs.smoke.steps.filter((step) => !step.run?.includes('scripts/install-smoke.mjs')); }, /RELEASE_SMOKE/],
-  ['smoke expression interpolation in run', (workflow) => { workflow.jobs.smoke.steps.find((step) => step.run?.includes('scripts/install-smoke.mjs')).run = 'bun scripts/install-smoke.mjs --spec "${{ matrix.package.name }}@${{ matrix.package.version }}"'; }, /RELEASE_SMOKE/],
   ['owner gate removal', (workflow) => { workflow.jobs.publish.if = "needs.plan.outputs.packages != '[]'"; }, /RELEASE_GATE/],
   ['OIDC permission removal', (workflow) => { delete workflow.jobs.publish.permissions['id-token']; }, /RELEASE_PROVENANCE/],
   ['self-hosted runner', (workflow) => { workflow.jobs.publish['runs-on'] = 'self-hosted'; }, /RELEASE_RUNNER/],

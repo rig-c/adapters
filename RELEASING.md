@@ -9,11 +9,13 @@ Each host has an independent version and tag: `pixi-vX.Y.Z`,
 3. The release tower creates the matching tag on the merged commit and pushes
    that tag. Creating a version commit or merging a PR alone publishes nothing.
 4. `.github/workflows/release.yml` validates the tag and publishes that host
-   with `npm publish --access public --provenance --ignore-scripts`. After
-   `publish` succeeds, a separate `smoke` job without `id-token` or an
-   `environment` runs `bun scripts/install-smoke.mjs --spec "<name>@<version>"`
-   (installing with `--ignore-scripts`, so lifecycle scripts do not run). A red
-   smoke after a green publish means the package is already published on npm.
+   with `npm publish --access public --provenance --ignore-scripts`.
+5. After publish, the release tower runs
+   `bun scripts/install-smoke.mjs --spec "<name>@<version>"` from a clean
+   checkout for each package cut and quotes the command, exit code, and
+   `[bar3:installed-smoke]` result line in the cut report; a cut report without
+   it is incomplete. It is run by hand because it installs and runs registry
+   code, so it does not run in a workflow that a tag or dispatch can trigger.
 
 Publication retains `ADAPTERS_PUBLISH_ENABLED=true`, the `npm` environment,
 GitHub-hosted runners and publish-job-only `id-token: write`. No npm token is
