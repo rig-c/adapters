@@ -54,7 +54,8 @@ poser. Clipping, dark tint, blend, page alpha mode and draw order are preserved.
 draw, including after direct mutations of `rig.player`. Runtime updates retain
 the last drawn numbers in reusable Float64 buffers and materialize the record
 only when requested. The first occurrence of a runtime attachment obtains a
-real snapshot for metadata absent from the lease (`z` and mesh `sequence`).
+real snapshot for metadata the adapter does not read from the lease (`z` and
+mesh `sequence`).
 Steady updates of known attachments do not request snapshots. The oracle path
 keeps its snapshot fallback; no allocation-free claim covers that path.
 
