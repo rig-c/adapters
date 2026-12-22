@@ -88,9 +88,9 @@ reads dial ranges from compiled slider constraints and applies the exact
 critically damped omega 20 spring. Callers supply dial bone names; missing or
 unsupported sliders refuse by name. Eyes follow immediately, head/body follow
 on the spring, roll retains its existing mapping, and idle blink/breath plus
-the calibrated global hair impulse remain in the example. The public slider
-fixture is used today; refresh against the first released public depth rig is
-pending that released input.
+the calibrated global hair impulse remain in the example. The fixture is a 2.5D
+depth rig built with released tools, pinned to its public recipe in
+`rig-c/examples`.
 
 `bun install`, `bun run dev` runs the root demo; the [Three.js demo](three-demo.html)
 provides orthographic and perspective scenes. `bun run verify` builds every
