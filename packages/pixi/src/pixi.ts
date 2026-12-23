@@ -1547,6 +1547,16 @@ export interface PixiRigOptions {
   liveFrameChecks?: boolean;
   /** Explicit reference poser, useful when validating unsupported runtime views. */
   poser?: 'auto' | 'oracle';
+  /**
+   * Stand the player on rig-c's live tracks from the first `play`, so the
+   * first composing call — a mix, another track, a queue, a clear — never
+   * replays. Without it a plain `play` runs on the single live track, and the
+   * first composing call carries it over by replaying the time played, which
+   * on a stage that idled a while is one long frame. Pick the single track for
+   * a rig whose animations key what the tracks do not mix (constraints,
+   * sequences, the draw order, a path's deform); pick the tracks for layering.
+   */
+  tracks?: boolean;
   /** Initial skin name (defaults to `'default'`). */
   skin?: string;
   /** Optional initial slot filter (`only` / `hide`). */
@@ -1639,6 +1649,7 @@ export class PixiRig extends Container {
       slots: options.slots,
       liveFrameChecks: options.liveFrameChecks,
       poser: options.poser,
+      tracks: options.tracks,
     });
     if (rawScale !== undefined) {
       this.player.timeScale = rawScale;

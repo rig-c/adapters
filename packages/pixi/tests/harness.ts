@@ -2089,6 +2089,7 @@ const harness = {
   slotCounterProbe,
   snapshotSeedProbe,
   oracleRetentionProbe,
+  composedProbe,
   liveLeaseProbe,
   livePictureProbe,
   BLEND_PIXI,
@@ -2135,6 +2136,16 @@ async function oracleRetentionProbe(rigName: string) {
     return { poser: rig.player.poser, equalCurrent, retainedLastDraw, staleRefused, nestedStale, unchangedScene,
       retainedAfterNextDraw: JSON.stringify(drawn) === saved,
       nextEqualCurrent: JSON.stringify(rig.drawnFrame()) === JSON.stringify(rig.player.posedFrame()) };
+  } finally { rig.destroy(); }
+}
+
+async function composedProbe(options: { tracks?: boolean }) {
+  const assets = await getAssets('figure');
+  const rig = new PixiRig(assets, { ticker: null, autoUpdate: false, ...options });
+  try {
+    const constructed = rig.composed;
+    rig.play('walk');
+    return { constructed, played: rig.composed };
   } finally { rig.destroy(); }
 }
 
