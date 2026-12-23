@@ -1259,3 +1259,12 @@ test.describe('Issue #4 — PixiRig live player in a Pixi scene', () => {
     expect(diffs).toEqual([]);
   });
 });
+
+test('Issue #166: tracks — the option reaches the player, which composes at the first plain play and not before', async ({ page }) => {
+  await page.goto(HARNESS_URL);
+  await page.waitForFunction(() => Boolean(window.rigAdaptersHarness));
+  const withTracks = await page.evaluate(() => window.rigAdaptersHarness.composedProbe({ tracks: true }));
+  const without = await page.evaluate(() => window.rigAdaptersHarness.composedProbe({}));
+  expect(withTracks).toEqual({ constructed: false, played: true });
+  expect(without).toEqual({ constructed: false, played: false });
+});
