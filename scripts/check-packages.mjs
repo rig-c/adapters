@@ -32,7 +32,7 @@ for (const pkg of packages) {
   for (const file of listing.files.filter((entry) => entry.path.startsWith('dist/'))) {
     const text = readFileSync(join(pkg.dir, file.path), 'utf8');
     assert(!/@esotericsoftware|spine-core/.test(text), `PACK_RUNTIME: ${pkg.name}/${file.path}`);
-    assert(!/from\s*["']@rig-c\/adapters-shared/.test(text), `PACK_PRIVATE_IMPORT: ${pkg.name}/${file.path}`);
+    assert(!/["']@rig-c\/adapters-shared/.test(text), `PACK_PRIVATE_IMPORT: ${pkg.name}/${file.path}`);
   }
   console.log(`[bar1:pack] ${pkg.name}: ${listing.files.map((entry) => entry.path).join(', ')}; PASS`);
   console.log(`[bar4:tarball-runtime] ${pkg.name}: prohibited runtime/private imports (empty); PASS`);
