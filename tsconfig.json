@@ -8,6 +8,9 @@
       "DOM",
       "DOM.Iterable"
     ],
+    // TypeScript 7 loads only the `@types` packages named here. The program uses
+    // Node built-ins through the `rig-c` source and the test and bench files.
+    "types": ["node"],
     "strict": true,
     "noUncheckedIndexedAccess": false,
     "noEmit": true,
