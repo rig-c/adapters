@@ -1,0 +1,23 @@
+# The lint gate (`bun run lint`). It needs Bun 1.5.
+
+[lint]
+ignorePatterns = [
+  "**/node_modules/**",
+  # Generated library and demo build output.
+  "**/dist/**",
+  # Generated gallery, test rig and benchmark builds.
+  "/public/**",
+]
+
+# Only the rule in the override below runs: every Bun default rule goes off.
+[lint.rules]
+"eslint/*" = "off"
+"@typescript-eslint/*" = "off"
+"bun:test/*" = "off"
+"react/jsx-uses-react" = "off"
+
+[[lint.overrides]]
+files = ["**/*.ts"]
+
+[lint.overrides.rules]
+"@typescript-eslint/no-explicit-any" = "error"

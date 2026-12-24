@@ -11,6 +11,9 @@ for (const pkg of packages) {
     format: ['esm'],
     target: 'es2022',
     platform: 'browser',
+    // tsup's declaration bundler loads the compiler API under the name `typescript`, and TypeScript 7
+    // does not export that API. So `typescript` stays 5.9.3 here, and the type checks in package.json
+    // run TypeScript 7 as `typescript-7`, until tsup no longer needs the name.
     dts: true,
     splitting: false,
     clean: true,
