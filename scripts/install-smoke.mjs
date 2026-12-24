@@ -145,7 +145,7 @@ export async function runInstallSmoke(argv = process.argv.slice(2)) {
       writeFileSync(join(consumer, 'main.ts'), `${namespaces}\nimport { loadModel } from '@rig-c/play';\nimport { smoke } from './smoke.ts';\nconst namespaces = [${runtimeKeys.map((_, i) => `api${i}`).join(',')}];\nwindow.smokeResult = (async () => { const exported = namespaces.map((api) => Object.keys(api).sort()); if (exported.some((names) => names.length === 0)) throw new Error('INSTALL_EXPORTS: empty public entry'); const assets = await loadModel({ modelUrl: '/rigs/walk/skeleton.model.json' }); const pixels = await smoke(assets); return { exported, pixels }; })().catch((error) => ({ error: String(error) }));\n`);
       writeFileSync(join(consumer, 'index.html'), '<!doctype html><script type="module" src="/main.ts"></script>');
       // Type-only import all declared names: use the shipped declaration's own AST.
-      const ts = await import('typescript');
+      const ts = await import('typescript-api');
       const ast = ts.createSourceFile('index.d.ts', declaration, ts.ScriptTarget.Latest, true);
       const names = [];
       for (const statement of ast.statements) {

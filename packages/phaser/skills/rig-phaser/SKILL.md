@@ -72,8 +72,9 @@ assets.dispose();
 1. `node_modules/@rig-c/phaser/README.md` ([on GitHub](https://github.com/rig-c/adapters/blob/main/packages/phaser/README.md)) —
    `PhaserRig`, `PhaserRenderer`, shared page-texture ref-counting, stencil
    clips, two-colour tint, `BLEND_PHASER` and screen-vertex readers.
-2. `node_modules/@rig-c/phaser/dist/index.d.ts` — the exact exported types and
-   options matching the installed version.
+2. `node_modules/@rig-c/phaser/dist/index.d.ts` and the declaration files it
+   re-exports — the exact exported types and options matching the installed
+   version.
 3. [@rig-c/play's REFERENCE.md](https://github.com/rig-c/play/blob/main/docs/REFERENCE.md) —
    the underlying `loadModel`, `RigPlayer`, `LiveFrame` and `PosedFrame`
    contracts.

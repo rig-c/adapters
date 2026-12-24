@@ -84,8 +84,9 @@ requestAnimationFrame(frame);
 1. `node_modules/@rig-c/three/README.md` ([on GitHub](https://github.com/rig-c/adapters/blob/main/packages/three/README.md)) —
    `ThreeRig`, `ThreeRenderer`, `resourceCounts()`, shared page textures, depth
    and `renderOrder`, shader blend/tint rules and `THREE_CLIP_CAPACITY`.
-2. `node_modules/@rig-c/three/dist/index.d.ts` — the exact exported types and
-   options matching the installed version.
+2. `node_modules/@rig-c/three/dist/index.d.ts` and the declaration files it
+   re-exports — the exact exported types and options matching the installed
+   version.
 3. [@rig-c/play's REFERENCE.md](https://github.com/rig-c/play/blob/main/docs/REFERENCE.md) —
    the underlying `loadModel`, `RigPlayer`, `LiveFrame` and `PosedFrame`
    contracts.

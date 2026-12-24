@@ -71,8 +71,9 @@ use `PixiRenderer` directly when you own the `RigPlayer` yourself. Both
 1. `node_modules/@rig-c/pixi/README.md` ([on GitHub](https://github.com/rig-c/adapters/blob/main/packages/pixi/README.md)) —
    `PixiRig`, `PixiRenderer`, `liveFrameChecks`, `poser`, `draw()` vs
    `drawnFrame()`, and separate pose/draw staging.
-2. `node_modules/@rig-c/pixi/dist/index.d.ts` — the exact exported types and
-   options matching the installed version.
+2. `node_modules/@rig-c/pixi/dist/index.d.ts` and the declaration files it
+   re-exports — the exact exported types and options matching the installed
+   version.
 3. [@rig-c/play's REFERENCE.md](https://github.com/rig-c/play/blob/main/docs/REFERENCE.md) —
    the underlying `loadModel`, `RigPlayer`, `LiveFrame` and `PosedFrame`
    contracts.
