@@ -1,6 +1,18 @@
+import { join } from 'node:path';
 import { defineConfig } from '@playwright/test';
 
 const DEFAULT_PORT = 4322;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// Playwright prepends "**/" to string testIgnore globs and matches them against
+// full paths, so anchor a RegExp to this checkout's root to ignore only a
+// nested .worktrees directory inside it (not an ancestor segment).
+const nestedWorktreesIgnore = new RegExp(
+  `^${escapeRegExp(join(import.meta.dirname, '.worktrees').replaceAll('\\', '/'))}(?:/|$)`,
+);
 
 function resolveTestPort(raw: string | undefined): number {
   if (raw === undefined) return DEFAULT_PORT;
@@ -18,7 +30,7 @@ const port = resolveTestPort(process.env.TEST_PORT);
 export default defineConfig({
   testDir: '.',
   testMatch: ['packages/**/tests/*.spec.ts', 'examples/**/tests/*.spec.ts'],
-  testIgnore: ['**/.worktrees/**'],
+  testIgnore: [nestedWorktreesIgnore],
   timeout: 60_000,
   expect: { timeout: 30_000 },
   workers: 2,
