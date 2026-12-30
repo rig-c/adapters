@@ -3,7 +3,7 @@ import { RetainedRuntimeFrame } from '@rig-c/adapters-shared';
 import { fixtureModelUrl } from '@rig-c/adapters-shared/fixtures';
 import { BufferAttribute, Group, Mesh, MeshBasicMaterial, OrthographicCamera, PerspectiveCamera, PlaneGeometry, Scene, Vector3, WebGLRenderer } from 'three';
 import { ThreeRenderer, ThreeRig, getLivePageTextureCount, getPageRefCount, readMeshScreenVertices, type ThreeSlotMesh } from '../src/index.ts';
-import { makePremultipliedTwinImage } from './png.ts';
+import { makePremultipliedTwinImage } from '../../shared/tests/png.ts';
 
 const cache = new Map<string, Promise<ModelAssets>>();
 async function assetsFor(name: string) { let p = cache.get(name); if (!p) { p = loadModel({ modelUrl: fixtureModelUrl(name) }); cache.set(name, p); } return p; }
