@@ -58,6 +58,7 @@ function blendModesFor(renderer: Phaser.Renderer.WebGL.WebGLRenderer): Record<Bl
 
 /** Phaser's native tint is RGB8; opacity remains the object's scalar alpha. */
 export function tintToPhaser(tint: readonly [number, number, number, number]): { color: number; alpha: number } {
+  assertFiniteValues(tint, 4, 'tint', 'tintToPhaser', false);
   const [r, g, b] = tint.map((value) => Math.round(clamp01(value) * 255));
   return { color: (r << 16) | (g << 8) | b, alpha: clamp01(tint[3]) };
 }
@@ -146,7 +147,11 @@ export class PhaserRenderer {
       names.add(slot.slot);
       if (slot.kind !== 'region' && slot.kind !== 'mesh') throw new Error(`${detail} has unsupported kind "${String((slot as {kind:unknown}).kind)}" (expected region or mesh)`);
       if (typeof slot.pma !== 'boolean') throw new Error(`${detail} has invalid pma=${String(slot.pma)} (expected boolean)`);
-      if (!this.assets.pageImages.has(slot.page)) throw new Error(`${detail} is missing from assets.pageImages (expected loaded page)`);
+      const image = this.assets.pageImages.get(slot.page);
+      if (!image) throw new Error(`${detail} is missing from assets.pageImages (expected loaded page)`);
+      if (!(image.naturalWidth > 0 && image.naturalHeight > 0)) {
+        throw new Error(`${detail} has naturalWidth=${image.naturalWidth} naturalHeight=${image.naturalHeight} (expected decoded page with positive dimensions)`);
+      }
       const coords = slot.kind === 'region' ? slot.corners : slot.vertices;
       const coordCount = numberCount(coords);
       if ((!indexed && !Array.isArray(coords)) || coordCount < 6 || coordCount % 2 !== 0 || (slot.kind === 'region' && coordCount !== 8)) throw new Error(`${detail} has invalid geometry (expected four region corners or finite mesh x/y pairs)`);

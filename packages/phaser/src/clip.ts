@@ -3,6 +3,10 @@ import type { DrawClip } from '@rig-c/adapters-shared';
 import type { PosedClip } from '@rig-c/play';
 
 function cross(a: number[], b: number[], c: number[]): number { return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]); }
+function onSegment(a: number[], b: number[], p: number[]): boolean {
+  return cross(a, b, p) === 0 && p[0] >= Math.min(a[0], b[0]) && p[0] <= Math.max(a[0], b[0])
+    && p[1] >= Math.min(a[1], b[1]) && p[1] <= Math.max(a[1], b[1]);
+}
 function hull(points: number[][]): number[][] {
   const sorted = [...points].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   const half = (items: number[][]) => {
@@ -37,7 +41,8 @@ export function clipPoints(clip: PosedClip | DrawClip, detail: string, indexed =
     for (let j = i + 2; j < n; j++) {
       if (i === 0 && j === n - 1) continue;
       const c = points[j], d = points[(j + 1) % n];
-      if (cross(a, b, c) * cross(a, b, d) < 0 && cross(c, d, a) * cross(c, d, b) < 0) fail(`self-crossing edges ${i}/${j}`);
+      const crossing = cross(a, b, c) * cross(a, b, d) < 0 && cross(c, d, a) * cross(c, d, b) < 0;
+      if (crossing || onSegment(a, b, c) || onSegment(a, b, d) || onSegment(c, d, a) || onSegment(c, d, b)) fail(`self-crossing edges ${i}/${j}`);
     }
   }
   if (area === 0) fail('zero area');

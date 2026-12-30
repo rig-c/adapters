@@ -1,3 +1,4 @@
+import { getPhaserLivePageTextureCount, getPhaserPageRefCount } from '../src/index.ts';
 import * as liveHarness from './live-harness.ts';
 import * as meshHarness from './full-harness.ts';
 import { CanvasRenderer, loadModel, RigPlayer, type ModelAssets, type PosedFrame, type PosedRegion } from '@rig-c/play';
@@ -285,3 +286,7 @@ declare global { interface Window { phaserMeshHarness: typeof meshHarness } }
 
 declare global { interface Window { phaserLiveHarness: typeof liveHarness } }
 window.phaserLiveHarness = liveHarness;
+
+const boundaries = { PhaserRenderer, gameFor, regionFrame, views, tintToPhaser, getPhaserLivePageTextureCount, getPhaserPageRefCount };
+declare global { interface Window { phaserBoundaries: typeof boundaries } }
+window.phaserBoundaries = boundaries;
