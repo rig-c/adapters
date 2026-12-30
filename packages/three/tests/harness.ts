@@ -573,3 +573,7 @@ export async function poseColumnProbe(options: { rigName: 'spineboy' | 'raptor';
     assets.dispose();
   }
 }
+
+const boundaries = { ThreeRenderer, Group, host, posed, views, getLivePageTextureCount, getPageRefCount, readMeshScreenVertices, OrthographicCamera };
+declare global { interface Window { threeBoundaries: typeof boundaries } }
+window.threeBoundaries = boundaries;
