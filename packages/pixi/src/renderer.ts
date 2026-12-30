@@ -3,7 +3,6 @@ import {
   numberSource,
   numberOffset,
   numberCount,
-  type DrawNumbers,
   type DrawClip,
   type DrawMesh,
   type DrawRegion,
@@ -11,17 +10,11 @@ import {
 } from './live.ts';
 import { canDrawDirect, createDirectView } from './direct-view.ts';
 import { clamp01 } from '@rig-c/adapters-shared';
-import { type ModelAssets, type LiveFrame, type LiveNumbers, type PosedFrame } from '@rig-c/play';
+import { type RigPlayer, type ModelAssets, type LiveFrame, type PosedFrame } from '@rig-c/play';
 import {
-  type BLEND_MODES,
-  ColorMatrixFilter,
   Container,
   Graphics,
   ImageSource,
-  Mesh,
-  MeshGeometry,
-  Rectangle,
-  Sprite,
   Texture,
 } from 'pixi.js';
 import {
@@ -36,54 +29,14 @@ import {
 } from './validation.ts';
 import {
   sharedPageSources,
-  livePageSources,
+  RendererTextures,
   DirectPageTextures,
   getLivePageTextureCount,
 } from './page-textures.ts';
-import { PixiRig } from './rig.ts';
-
-interface PreparedSlotCommon {
-  poolKey: string;
-  blendMode: BLEND_MODES;
-  color: number;
-  alpha: number;
-  darkMatrix: PixiColorMatrix | null;
-  clipPlan: ValidatedClip | null;
-}
-
-interface PreparedSlotItem extends PreparedSlotCommon {
-  kind: 'region' | 'mesh';
-  slot: DrawSlot;
-  texture: Texture;
-}
-
-interface MeshSlotEntry {
-  mesh: Mesh<MeshGeometry>;
-  geometry: MeshGeometry;
-  positions: Float32Array;
-  verticesRef: DrawNumbers | null;
-  uvsRef: LiveNumbers | null;
-  trianglesRef: LiveNumbers | null;
-  page: string | null;
-  pma: boolean | null;
-  texture: Texture | null;
-  darkFilter: ColorMatrixFilter | null;
-}
-
-interface RegionSlotEntry {
-  sprite: Sprite;
-  darkFilter: ColorMatrixFilter | null;
-  uvsRef: LiveNumbers | null;
-  page: string | null;
-  pma: boolean | null;
-  texture: Texture | null;
-  c0: number;
-  c1: number;
-  c2: number;
-  c3: number;
-  c4: number;
-  c5: number;
-}
+import {
+  destroySlotViews, updateRegionView, updateMeshView,
+  type MeshSlotEntry, type PreparedSlotItem, type RegionSlotEntry,
+} from './slot-views.ts';
 
 interface ValidatedPageInfo {
   pageImage: HTMLImageElement;
@@ -110,30 +63,7 @@ export function destroyDirectView(renderer: PixiRenderer): void {
   }
 }
 
-function destroySlotViews(
-  regions: Map<string, RegionSlotEntry>,
-  meshes: Map<string, MeshSlotEntry>,
-  masks: Graphics[],
-  regionTextures: Map<string, Texture>,
-): void {
-  for (const mask of masks) mask.destroy();
-  masks.length = 0;
-  for (const entry of regions.values()) {
-    entry.darkFilter?.destroy();
-    entry.sprite.destroy();
-  }
-  regions.clear();
-  for (const entry of meshes.values()) {
-    entry.darkFilter?.destroy();
-    entry.mesh.destroy();
-    entry.geometry.destroy(true);
-  }
-  meshes.clear();
-  for (const texture of regionTextures.values()) texture.destroy(false);
-  regionTextures.clear();
-}
-
-export function renderRigFrame(rig: PixiRig, frame: PosedFrame | LiveFrame): void {
+export function renderRigFrame(rig: Container & { renderer: PixiRenderer; player: RigPlayer }, frame: PosedFrame | LiveFrame): void {
   const { renderer } = rig;
   if (rig.player.poser !== 'runtime' || !canDrawDirect(rig, frame)) {
     renderer.render(frame);
@@ -246,9 +176,7 @@ export class PixiRenderer {
    */
   meshBatchMode: 'auto' | 'batch' = 'batch';
 
-  private readonly retainedPages = new Set<HTMLImageElement>();
-  private readonly regionTextures = new Map<string, Texture>();
-  private readonly pageTextures = new Map<string, Texture>();
+  private readonly textures = new RendererTextures();
   private readonly regionPool = new Map<string, RegionSlotEntry>();
   private readonly meshPool = new Map<string, MeshSlotEntry>();
   private readonly maskPool: Graphics[] = [];
@@ -266,48 +194,46 @@ export class PixiRenderer {
     public readonly root: Container,
     private readonly assets: ModelAssets,
   ) {
-    if (root instanceof PixiRig) {
-      directAccess.set(this, {
-        createPages: () => new DirectPageTextures((pageImage, pma) => this.sourceFor(pageImage, pma)),
-        pageImageFor: (slot, ordinal) => {
-          const pageImage = this.assets.pageImages.get(slot.page);
-          const width = pageImage?.naturalWidth || pageImage?.width || 0;
-          const height = pageImage?.naturalHeight || pageImage?.height || 0;
-          if (!pageImage || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-            throw new Error(`PIXI_DIRECT_PAGE: drawOrder[${ordinal}] slot "${slot.slot}" page "${slot.page}" needs a decoded page image`);
+    directAccess.set(this, {
+      createPages: () => new DirectPageTextures((pageImage, pma) => this.textures.sourceFor(pageImage, pma)),
+      pageImageFor: (slot, ordinal) => {
+        const pageImage = this.assets.pageImages.get(slot.page);
+        const width = pageImage?.naturalWidth || pageImage?.width || 0;
+        const height = pageImage?.naturalHeight || pageImage?.height || 0;
+        if (!pageImage || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+          throw new Error(`PIXI_DIRECT_PAGE: drawOrder[${ordinal}] slot "${slot.slot}" page "${slot.page}" needs a decoded page image`);
+        }
+        return pageImage;
+      },
+      updateGroup: () => {
+        if (this.useRenderGroup) {
+          if (!root.isRenderGroup) {
+            root.enableRenderGroup();
+            this.autoPromotedRenderGroup = true;
           }
-          return pageImage;
-        },
-        updateGroup: () => {
-          if (this.useRenderGroup) {
-            if (!root.isRenderGroup) {
-              root.enableRenderGroup();
-              this.autoPromotedRenderGroup = true;
-            }
-          } else if (this.autoPromotedRenderGroup && root.isRenderGroup) {
-            root.disableRenderGroup();
-            this.autoPromotedRenderGroup = false;
+        } else if (this.autoPromotedRenderGroup && root.isRenderGroup) {
+          root.disableRenderGroup();
+          this.autoPromotedRenderGroup = false;
+        }
+      },
+      enter: () => {
+        root.removeChildren();
+        if (this.rootMask) {
+          if (root.mask === this.rootMask) {
+            root.setMask({ inverse: false });
+            root.mask = null;
           }
-        },
-        enter: () => {
-          root.removeChildren();
-          if (this.rootMask) {
-            if (root.mask === this.rootMask) {
-              root.setMask({ inverse: false });
-              root.mask = null;
-            }
-            this.rootMask.destroy();
-            this.rootMask = null;
-          }
-          destroySlotViews(this.regionPool, this.meshPool, this.maskPool, this.regionTextures);
-          this.lastLiveFrame = null;
-          this.validatedClips.clear();
-          this.validatedPages.clear();
-          this.slotCounts.clear();
-          this.preparedPool.length = 0;
-        },
-      });
-    }
+          this.rootMask.destroy();
+          this.rootMask = null;
+        }
+        destroySlotViews(this.regionPool, this.meshPool, this.maskPool, this.textures.regionTextures);
+        this.lastLiveFrame = null;
+        this.validatedClips.clear();
+        this.validatedPages.clear();
+        this.slotCounts.clear();
+        this.preparedPool.length = 0;
+      },
+    });
   }
 
   /** Number of pooled `Sprite` instances currently owned by this renderer. */
@@ -339,12 +265,12 @@ export class PixiRenderer {
 
   /** Number of lightweight `Texture` views (`regionTextures + pageTextures`) owned by this renderer. */
   get textureViewCount(): number {
-    return this.regionTextures.size + this.pageTextures.size;
+    return this.textures.regionTextures.size + this.textures.pageTextures.size;
   }
 
   /** Number of page `HTMLImageElement`s currently retained by this renderer. */
   get retainedPageCount(): number {
-    return this.retainedPages.size;
+    return this.textures.retainedPages.size;
   }
 
   /** Whether `dispose()` has been called on this renderer. */
@@ -508,12 +434,13 @@ export class PixiRenderer {
 
     for (let i = 0; i < slotCount; i++) {
       const item = prepared[i];
-      const { poolKey } = item;
 
       const view =
         item.kind === 'region'
-          ? this.updateRegionView(poolKey, item, item.slot as DrawRegion)
-          : this.updateMeshView(poolKey, item, item.slot as DrawMesh);
+          ? updateRegionView(this.regionPool, item, item.slot as DrawRegion)
+          : updateMeshView(
+              this.meshPool, this, this.liveInput, this.livePositionsUnchanged, item, item.slot as DrawMesh,
+            );
 
       if (!allShareRootClip && item.clipPlan !== null && item.slot.clip !== undefined) {
         while (this.maskPool.length <= maskPoolIndex) {
@@ -540,7 +467,7 @@ export class PixiRenderer {
    */
   getPageSource(pageName: string): ImageSource | undefined {
     const pageImage = this.assets.pageImages.get(pageName);
-    if (!pageImage || !this.retainedPages.has(pageImage)) return undefined;
+    if (!pageImage || !this.textures.retainedPages.has(pageImage)) return undefined;
     return sharedPageSources.get(pageImage)?.source;
   }
 
@@ -568,282 +495,12 @@ export class PixiRenderer {
       this.rootMask.destroy();
       this.rootMask = null;
     }
-    destroySlotViews(this.regionPool, this.meshPool, this.maskPool, this.regionTextures);
-    for (const texture of this.pageTextures.values()) {
-      texture.destroy(false);
-    }
-    this.pageTextures.clear();
-    for (const pageImage of this.retainedPages) {
-      const entry = sharedPageSources.get(pageImage);
-      if (!entry) continue;
-      entry.holders.delete(this);
-      if (entry.holders.size === 0 && this.releasePageSourcesOnDispose) {
-        entry.source.destroy();
-        livePageSources.delete(entry.source);
-        sharedPageSources.delete(pageImage);
-      }
-    }
-    this.retainedPages.clear();
+    destroySlotViews(this.regionPool, this.meshPool, this.maskPool, this.textures.regionTextures);
+    this.textures.release(this.releasePageSourcesOnDispose);
     this.validatedClips.clear();
     this.validatedPages.clear();
     this.slotCounts.clear();
     this.preparedPool.length = 0;
-  }
-
-  private updateRegionView(poolKey: string, item: PreparedSlotItem, slot: DrawRegion): Sprite {
-    let entry = this.regionPool.get(poolKey);
-    if (!entry) {
-      const sprite = new Sprite(Texture.EMPTY);
-      sprite.roundPixels = false;
-      entry = {
-        sprite,
-        darkFilter: null,
-        uvsRef: null,
-        page: null,
-        pma: null,
-        texture: null,
-        c0: NaN,
-        c1: NaN,
-        c2: NaN,
-        c3: NaN,
-        c4: NaN,
-        c5: NaN,
-      };
-      this.regionPool.set(poolKey, entry);
-    }
-    const { sprite } = entry;
-    if (sprite.label !== slot.slot) {
-      sprite.label = slot.slot;
-    }
-    const textureChanged = entry.texture !== item.texture;
-    if (textureChanged) {
-      sprite.texture = item.texture;
-    }
-    entry.uvsRef = slot.uvs;
-    entry.page = slot.page;
-    entry.pma = slot.pma;
-    entry.texture = item.texture;
-
-    this.applyColorAndBlend(entry, sprite, item);
-
-    // Apply the affine basis (a, b, c, d, tx, ty) directly via position,
-    // skew, and scale with rotation=0 rather than sprite.setFromMatrix(),
-    // because PixiJS Matrix.decompose zeroes skew when |skewX + skewY| < 1e-5,
-    // which would shift corners of large sprites by up to ~3.3e-5 px.
-    const corners = numberSource(slot.corners);
-    const cornerOffset = numberOffset(slot.corners);
-    const c0 = corners[cornerOffset + 0];
-    const c1 = corners[cornerOffset + 1];
-    const c2 = corners[cornerOffset + 2];
-    const c3 = corners[cornerOffset + 3];
-    const c4 = corners[cornerOffset + 4];
-    const c5 = corners[cornerOffset + 5];
-    if (
-      textureChanged ||
-      entry.c0 !== c0 ||
-      entry.c1 !== c1 ||
-      entry.c2 !== c2 ||
-      entry.c3 !== c3 ||
-      entry.c4 !== c4 ||
-      entry.c5 !== c5
-    ) {
-      entry.c0 = c0;
-      entry.c1 = c1;
-      entry.c2 = c2;
-      entry.c3 = c3;
-      entry.c4 = c4;
-      entry.c5 = c5;
-      const w = item.texture.orig.width;
-      const h = item.texture.orig.height;
-      const sblX = c0;
-      const sblY = -c1;
-      const sulX = c2;
-      const sulY = -c3;
-      const surX = c4;
-      const surY = -c5;
-      const a = (surX - sulX) / w;
-      const b = (surY - sulY) / w;
-      const c = (sblX - sulX) / h;
-      const d = (sblY - sulY) / h;
-      sprite.position.set(sulX, sulY);
-      sprite.rotation = 0;
-      sprite.skew.set(Math.atan2(c, d), Math.atan2(b, a));
-      sprite.scale.set(Math.sqrt(a * a + b * b), Math.sqrt(c * c + d * d));
-    }
-
-    return sprite;
-  }
-
-  private updateMeshView(
-    poolKey: string,
-    item: PreparedSlotItem,
-    slot: DrawMesh,
-  ): Mesh<MeshGeometry> {
-    const verts = slot.vertices;
-    const points = numberSource(verts);
-    const offset = numberOffset(verts);
-    const count = numberCount(verts);
-    let entry = this.meshPool.get(poolKey);
-
-    if (!entry) {
-      const positions = new Float32Array(count);
-      for (let i = 0; i < count; i += 2) {
-        positions[i] = points[offset + i];
-        positions[i + 1] = points[offset + i + 1];
-      }
-      const uvs = new Float32Array(slot.uvs.length);
-      const indices = new Uint32Array(slot.triangles.length);
-      for (let i = 0; i < uvs.length; i++) uvs[i] = slot.uvs[i];
-      for (let i = 0; i < indices.length; i++) indices[i] = slot.triangles[i];
-      const geometry = new MeshGeometry({
-        positions,
-        uvs,
-        indices,
-      });
-      geometry.batchMode = this.meshBatchMode;
-      const mesh = new Mesh({
-        geometry,
-        texture: item.texture,
-        roundPixels: false,
-      });
-      // Keep Y-up Float32 positions, and reflect once through the host transform.
-      mesh.scale.y = -1;
-      this.meshGeometryCount++;
-      this.positionUploadCount++;
-      this.uvUploadCount++;
-      this.triangleUploadCount++;
-      this.geometryUploadCount = this.uvUploadCount + this.triangleUploadCount;
-
-      entry = {
-        mesh,
-        geometry,
-        positions,
-        verticesRef: verts,
-        uvsRef: slot.uvs,
-        trianglesRef: slot.triangles,
-        page: slot.page,
-        pma: slot.pma,
-        texture: item.texture,
-        darkFilter: null,
-      };
-      this.meshPool.set(poolKey, entry);
-    } else {
-      // LiveFrame has a frame generation, not per-span dirtiness. A new pose
-      // conservatively uploads each mesh; a repeated unchanged lease skips it.
-      if (entry.positions.length !== count) {
-        const positions = new Float32Array(count);
-        for (let i = 0; i < count; i += 2) {
-          positions[i] = points[offset + i];
-          positions[i + 1] = points[offset + i + 1];
-        }
-        entry.positions = positions;
-        entry.geometry.positions = positions;
-        entry.verticesRef = verts;
-        this.positionUploadCount++;
-      } else if (this.liveInput) {
-        if (this.alwaysReuploadGeometry || !this.livePositionsUnchanged) {
-          const positions = entry.positions;
-          // Typed assignment converts Float64 to Float32 without a transient
-          // subarray view; checked leases keep the same indexed read boundary.
-          for (let i = 0; i < count; i++) positions[i] = points[offset + i];
-          entry.geometry.getBuffer('aPosition').update();
-          this.positionUploadCount++;
-        }
-        entry.verticesRef = verts;
-      } else {
-        const positions = entry.positions;
-        let changed = this.alwaysReuploadGeometry;
-        for (let i = 0; i < count; i += 2) {
-          const x = Math.fround(points[offset + i]);
-          const y = Math.fround(points[offset + i + 1]);
-          if (positions[i] !== x || positions[i + 1] !== y) {
-            positions[i] = x;
-            positions[i + 1] = y;
-            changed = true;
-          }
-        }
-        entry.verticesRef = verts;
-        if (changed) {
-          entry.geometry.getBuffer('aPosition').update();
-          this.positionUploadCount++;
-        }
-      }
-
-      // Read indexed values directly; retain GPU buffers across checked leases too.
-      if (this.alwaysReuploadGeometry || entry.uvsRef !== slot.uvs) {
-        let uvs = entry.geometry.uvs;
-        // A new static-array identity requests an upload under the snapshot
-        // contract, even when its values match. Keep the GPU buffer in place.
-        let changed = this.alwaysReuploadGeometry || entry.uvsRef !== slot.uvs;
-        if (uvs.length !== slot.uvs.length) {
-          uvs = new Float32Array(slot.uvs.length);
-          entry.geometry.uvs = uvs;
-          changed = true;
-        }
-        for (let i = 0; i < uvs.length; i++) {
-          const value = Math.fround(slot.uvs[i]);
-          if (uvs[i] !== value) { uvs[i] = value; changed = true; }
-        }
-        if (changed) { entry.geometry.getBuffer('aUV').update(); this.uvUploadCount++; }
-        entry.uvsRef = slot.uvs;
-      }
-      if (this.alwaysReuploadGeometry || entry.trianglesRef !== slot.triangles) {
-        let indices = entry.geometry.indices;
-        let changed = this.alwaysReuploadGeometry || entry.trianglesRef !== slot.triangles;
-        if (indices.length !== slot.triangles.length) {
-          indices = new Uint32Array(slot.triangles.length);
-          entry.geometry.indices = indices;
-          changed = true;
-        }
-        for (let i = 0; i < indices.length; i++) {
-          const value = slot.triangles[i];
-          if (indices[i] !== value) { indices[i] = value; changed = true; }
-        }
-        if (changed) { entry.geometry.indexBuffer.update(); this.triangleUploadCount++; }
-        entry.trianglesRef = slot.triangles;
-      }
-      this.geometryUploadCount = this.uvUploadCount + this.triangleUploadCount;
-
-      entry.page = slot.page;
-      entry.pma = slot.pma;
-      entry.texture = item.texture;
-    }
-
-    const { mesh } = entry;
-    if (mesh.label !== slot.slot) {
-      mesh.label = slot.slot;
-    }
-    if (mesh.texture !== item.texture) {
-      mesh.texture = item.texture;
-    }
-    this.applyColorAndBlend(entry, mesh, item);
-
-    return mesh;
-  }
-
-  private applyColorAndBlend(
-    entry: { darkFilter: ColorMatrixFilter | null },
-    view: Sprite | Mesh<MeshGeometry>,
-    item: PreparedSlotCommon,
-  ): void {
-    if (item.darkMatrix !== null) {
-      if (!entry.darkFilter) {
-        entry.darkFilter = new ColorMatrixFilter();
-      }
-      entry.darkFilter.matrix = item.darkMatrix;
-      entry.darkFilter.blendMode = item.blendMode;
-      if (view.tint !== 0xffffff) view.tint = 0xffffff;
-      if (view.alpha !== 1) view.alpha = 1;
-      if (view.blendMode !== 'normal') view.blendMode = 'normal';
-      view.filters = [entry.darkFilter];
-    } else {
-      if (view.filters && view.filters.length > 0) {
-        view.filters = [];
-      }
-      if (view.tint !== item.color) view.tint = item.color;
-      if (view.alpha !== item.alpha) view.alpha = item.alpha;
-      if (view.blendMode !== item.blendMode) view.blendMode = item.blendMode;
-    }
   }
 
   private prepareSlot(slot: DrawSlot, poolKey: string, out: PreparedSlotItem, indexed: boolean): void {
@@ -863,7 +520,7 @@ export class PixiRenderer {
       );
     }
 
-    const blendMode = (BLEND_PIXI as Record<string, BLEND_MODES | undefined>)[slot.blend];
+    const blendMode = Object.hasOwn(BLEND_PIXI, slot.blend) ? BLEND_PIXI[slot.blend] : undefined;
     if (blendMode === undefined) {
       throw new Error(
         `PixiRenderer: slot "${slotName}" on page "${pageName}" has unsupported blend mode "${String(slot.blend)}" (expected Normal, Additive, Multiply, or Screen)`,
@@ -938,11 +595,11 @@ export class PixiRenderer {
         regionEntry.texture !== null &&
         !regionEntry.texture.destroyed
       ) {
-        this.sourceFor(pageImage, slot.pma);
+        this.textures.sourceFor(pageImage, slot.pma);
         texture = regionEntry.texture;
       } else {
         assertFiniteTuple(slot.uvs, 8, 'uvs', slotName, pageName, indexed);
-        texture = this.regionTextureFor(pageImage, pw, ph, slot);
+        texture = this.textures.regionTextureFor(pageImage, pw, ph, slot);
       }
 
       out.kind = 'region';
@@ -1005,10 +662,10 @@ export class PixiRenderer {
       meshEntry.texture !== null &&
       !meshEntry.texture.destroyed
     ) {
-      this.sourceFor(pageImage, slot.pma);
+      this.textures.sourceFor(pageImage, slot.pma);
       texture = meshEntry.texture;
     } else {
-      texture = this.pageTextureFor(pageImage, slot.page, slot.pma);
+      texture = this.textures.pageTextureFor(pageImage, slot.page, slot.pma);
     }
 
     out.kind = 'mesh';
@@ -1020,105 +677,5 @@ export class PixiRenderer {
     out.alpha = alpha;
     out.darkMatrix = darkMatrix;
     out.clipPlan = clipPlan;
-  }
-
-  private sourceFor(pageImage: HTMLImageElement, pma: boolean): ImageSource {
-    const desiredAlphaMode = pma ? 'premultiplied-alpha' : 'premultiply-alpha-on-upload';
-    let entry = sharedPageSources.get(pageImage);
-    if (!entry || entry.source.destroyed) {
-      const source = new ImageSource({
-        resource: pageImage,
-        alphaMode: desiredAlphaMode,
-        scaleMode: 'linear',
-        addressMode: 'clamp-to-edge',
-        autoGenerateMipmaps: false,
-      });
-      entry = {
-        source,
-        pma,
-        holders: new Set<PixiRenderer>(),
-      };
-      sharedPageSources.set(pageImage, entry);
-      livePageSources.add(source);
-    } else if (entry.pma !== pma) {
-      entry.pma = pma;
-      entry.source.alphaMode = desiredAlphaMode;
-      entry.source.update();
-    }
-
-    if (!this.retainedPages.has(pageImage)) {
-      this.retainedPages.add(pageImage);
-      entry.holders.add(this);
-    }
-
-    return entry.source;
-  }
-
-  private pageTextureFor(pageImage: HTMLImageElement, pageName: string, pma: boolean): Texture {
-    const key = `${pageName}\u0000${pma ? '1' : '0'}`;
-    let texture = this.pageTextures.get(key);
-    if (texture) {
-      this.sourceFor(pageImage, pma);
-      return texture;
-    }
-    const source = this.sourceFor(pageImage, pma);
-    texture = new Texture({ source });
-    this.pageTextures.set(key, texture);
-    return texture;
-  }
-
-  private regionTextureFor(
-    pageImage: HTMLImageElement,
-    pw: number,
-    ph: number,
-    slot: DrawRegion,
-  ): Texture {
-    const blU = slot.uvs[0], blV = slot.uvs[1], ulU = slot.uvs[2], ulV = slot.uvs[3];
-    const urU = slot.uvs[4], urV = slot.uvs[5], brU = slot.uvs[6], brV = slot.uvs[7];
-    const key = `${slot.page}\u0000${slot.pma ? '1' : '0'}\u0000${blU},${blV},${ulU},${ulV},${urU},${urV},${brU},${brV}`;
-    let texture = this.regionTextures.get(key);
-    if (texture) {
-      this.sourceFor(pageImage, slot.pma);
-      return texture;
-    }
-
-    const source = this.sourceFor(pageImage, slot.pma);
-    const u1 = Math.min(blU, ulU, urU, brU);
-    const u2 = Math.max(blU, ulU, urU, brU);
-    const v1 = Math.min(blV, ulV, urV, brV);
-    const v2 = Math.max(blV, ulV, urV, brV);
-
-    const frameW = Math.max(1, (u2 - u1) * pw);
-    const frameH = Math.max(1, (v2 - v1) * ph);
-    const frame = new Rectangle(u1 * pw, v1 * ph, frameW, frameH);
-
-    // Detect 90-degree atlas rotation (`region.degrees === 90`), where UL and UR
-    // share U (`ulU === urU`) and UL and BL share V (`ulV === blV`).
-    const turned = Math.abs(ulU - urU) < Math.abs(ulU - blU);
-    const orig = turned
-      ? new Rectangle(0, 0, frameH, frameW)
-      : new Rectangle(0, 0, frameW, frameH);
-    const rotate = turned ? 6 : 0;
-
-    texture = new Texture({
-      source,
-      frame,
-      orig,
-      rotate,
-    });
-
-    // Preserve the exact float32 UVs from PosedRegion.uvs on the four Sprite corners:
-    // (x0, y0) = UL, (x1, y1) = UR, (x2, y2) = BR, (x3, y3) = BL.
-    texture.uvs.x0 = ulU;
-    texture.uvs.y0 = ulV;
-    texture.uvs.x1 = urU;
-    texture.uvs.y1 = urV;
-    texture.uvs.x2 = brU;
-    texture.uvs.y2 = brV;
-    texture.uvs.x3 = blU;
-    texture.uvs.y3 = blV;
-
-    this.regionTextures.set(key, texture);
-    return texture;
   }
 }
