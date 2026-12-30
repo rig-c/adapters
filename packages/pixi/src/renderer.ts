@@ -40,7 +40,7 @@ import {
   DirectPageTextures,
   getLivePageTextureCount,
 } from './page-textures.ts';
-import { type PixiRig } from './rig.ts';
+import { PixiRig } from './rig.ts';
 
 interface PreparedSlotCommon {
   poolKey: string;
@@ -102,7 +102,7 @@ const directAccess = new WeakMap<PixiRenderer, {
   enter: () => void;
 }>();
 
-function destroyDirectView(renderer: PixiRenderer): void {
+export function destroyDirectView(renderer: PixiRenderer): void {
   const state = directViews.get(renderer);
   if (state) {
     directViews.delete(renderer);

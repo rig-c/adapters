@@ -17,7 +17,7 @@ import {
   type TrackEntry,
 } from '@rig-c/play';
 import { Container, type DestroyOptions, Ticker } from 'pixi.js';
-import { renderRigFrame, type PixiRigResourceCounts, PixiRenderer } from './renderer.ts';
+import { destroyDirectView, renderRigFrame, type PixiRigResourceCounts, PixiRenderer } from './renderer.ts';
 
 /**
  * Options for constructing a `PixiRig` display object.
