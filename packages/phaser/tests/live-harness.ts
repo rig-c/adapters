@@ -4,7 +4,7 @@ import { RetainedRuntimeFrame } from '@rig-c/adapters-shared';
 import { PhaserRenderer, PhaserRig, getPhaserLivePageTextureCount, getPhaserPageRefCount, getPhaserPageTexture } from '../src/index.ts';
 import { assetsFor, gameFor, composite } from './harness.ts';
 import { bounds, slotViews } from './full-harness.ts';
-import { makePremultipliedTwinImage } from './png.ts';
+import { makePremultipliedTwinImage } from '../../shared/tests/png.ts';
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 function native(game: Phaser.Game) { return game.renderer as Phaser.Renderer.WebGL.WebGLRenderer; }

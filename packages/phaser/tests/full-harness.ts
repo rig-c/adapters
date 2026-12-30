@@ -4,7 +4,7 @@ import { CanvasRenderer, RigPlayer, type PosedFrame, type PosedSlot, type ModelA
 import { PhaserRenderer, readMeshScreenVertices } from '../src/index.ts';
 import type { SlotView } from '../src/mesh.ts';
 import { assetsFor, gameFor, composite } from './harness.ts';
-import { makePremultipliedTwinImage } from './png.ts';
+import { makePremultipliedTwinImage } from '../../shared/tests/png.ts';
 
 export type Mutant = 'none' | 'reverse-map' | 'ignore-clip' | 'drop-dark' | 'double-pma';
 export async function pose(rig: string, animation: string, time: number) {
