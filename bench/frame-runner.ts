@@ -1,8 +1,8 @@
-import { DEFAULT_TIMING_PROTOCOL, parseTimingProtocol, type TimingProtocol } from './timing-protocol.ts';
+import type { TimingProtocol } from './timing-protocol.ts';
 import { splitClockControl, snapshotShare, premiseVerdict } from './pose-split.ts';
-import type { BenchArm, FrameBatchResult } from './bench-types.ts';
+import type { FrameBatchResult } from './bench-types.ts';
 import { getRenderer } from './gl.ts';
-import { type PreparedStage, activePreparedStage, activatePreparedStage } from './stages.ts';
+import { type PreparedStage, activePreparedStage } from './stages.ts';
 
 export function quantile(sorted: number[], q: number): number {
   if (sorted.length === 0) return 0;
@@ -49,11 +49,11 @@ export function summarizeFrameBatch(
   };
 }
 
-export function createFrameRunner(runPreparedFrames: (
+export function createPoseSplitRunner(runPreparedFrames: (
   measuredFrames: number, protocol: TimingProtocol,
 ) => Promise<FrameBatchResult>) {
   /** Split the existing pose workload; no adapter performance path is changed. */
-  async function runPreparedPoseSplit(measuredFrames = 76, splitFirst = false) {
+  return async function runPreparedPoseSplit(measuredFrames = 76, splitFirst = false) {
     if (!activePreparedStage?.splitPose || !activePreparedStage.poserCounts) {
       throw new Error('BENCH_POSE_SPLIT: prepare a rig-c-pixi stage before splitting its pose column');
     }
@@ -110,70 +110,5 @@ export function createFrameRunner(runPreparedFrames: (
       shareAfterWholeClockControl: Math.max(0, snapshotMs - clockControlMs) / poseMs,
       overhead: 'Three timer reads per instance; no costs subtracted from raw figures. Compare baseline poseP50Ms with split pose samples; clock control is a sensitivity estimate, not a proven overhead bound.',
     };
-  }
-
-  async function collectPreparedRuns(
-    runs: number,
-    measuredFrames: number,
-    checkRepro: boolean,
-    protocol: TimingProtocol = DEFAULT_TIMING_PROTOCOL,
-    options: { skipPreWarmup?: boolean; settleFrames?: number } = {},
-  ): Promise<{ set1: FrameBatchResult[]; set2: FrameBatchResult[] }> {
-    const timingProtocol = parseTimingProtocol(protocol);
-    if (!activePreparedStage) {
-      throw new Error('BENCH_STAGE_NOT_PREPARED: call prepareBenchmarkStage() before collectPreparedRuns()');
-    }
-    const prepared = activePreparedStage;
-    const { renderer } = await getRenderer();
-    const gl = renderer.gl;
-    const dt = 1 / 60;
-    const set1: FrameBatchResult[] = [];
-    const set2: FrameBatchResult[] = [];
-    // Reproducibility compares complete passes, each with the same warm-up.
-    for (const set of checkRepro ? [set1, set2] : [set1]) {
-      if (!options.skipPreWarmup) {
-        const winWithGc = window as Window & { gc?: () => void };
-        if (typeof winWithGc.gc === 'function') {
-          winWithGc.gc();
-          winWithGc.gc();
-        }
-        // Keep CPU P-core frequency and GPU command queue in steady state right after GC
-        for (let w = 0; w < 45; w++) {
-          prepared.poseAll(dt);
-          prepared.drawAll();
-        }
-      } else {
-        const settleFrames = options.settleFrames ?? 0;
-        for (let w = 0; w < settleFrames; w++) {
-          prepared.poseAll(dt);
-          prepared.drawAll();
-        }
-      }
-
-      if (timingProtocol === 'gpu-complete-v2') {
-        gl.finish();
-      }
-      for (let r = 0; r < runs; r++) {
-        set.push(await runPreparedFrames(measuredFrames, timingProtocol));
-      }
-    }
-    gl.finish();
-    return { set1, set2 };
-  }
-
-  async function runInterleavedArmBatch(
-    arm: BenchArm,
-    measuredFrames: number,
-    checkRepro: boolean,
-    protocol: TimingProtocol = DEFAULT_TIMING_PROTOCOL,
-    settleFrames = 4,
-  ): Promise<{ set1: FrameBatchResult[]; set2: FrameBatchResult[] }> {
-    activatePreparedStage(arm);
-    return collectPreparedRuns(1, measuredFrames, checkRepro, protocol, {
-      skipPreWarmup: true,
-      settleFrames,
-    });
-  }
-
-  return { runPreparedPoseSplit, collectPreparedRuns, runInterleavedArmBatch };
+  };
 }

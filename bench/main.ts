@@ -37,7 +37,7 @@ import {
   activatePreparedStage,
   disposePreparedStage,
 } from './stages.ts';
-import { quantile, summarizeFrameBatch, createFrameRunner } from './frame-runner.ts';
+import { quantile, summarizeFrameBatch, createPoseSplitRunner } from './frame-runner.ts';
 import * as PixiNamespace from 'pixi.js';
 
 export type {
@@ -287,7 +287,71 @@ export async function runPreparedFrames(
   return summarizeFrameBatch(prepared, times, poseTimes, drawTimes, totalDrawCalls, totalTriangles, timingProtocol);
 }
 
-export const { runPreparedPoseSplit, collectPreparedRuns, runInterleavedArmBatch } = createFrameRunner(runPreparedFrames);
+export const runPreparedPoseSplit = createPoseSplitRunner(runPreparedFrames);
+
+// The reproducibility controls extract these two function boundaries from this file.
+export async function collectPreparedRuns(
+  runs: number,
+  measuredFrames: number,
+  checkRepro: boolean,
+  protocol: TimingProtocol = DEFAULT_TIMING_PROTOCOL,
+  options: { skipPreWarmup?: boolean; settleFrames?: number } = {},
+): Promise<{ set1: FrameBatchResult[]; set2: FrameBatchResult[] }> {
+  const timingProtocol = parseTimingProtocol(protocol);
+  if (!activePreparedStage) {
+    throw new Error('BENCH_STAGE_NOT_PREPARED: call prepareBenchmarkStage() before collectPreparedRuns()');
+  }
+  const prepared = activePreparedStage;
+  const { renderer } = await getRenderer();
+  const gl = renderer.gl;
+  const dt = 1 / 60;
+  const set1: FrameBatchResult[] = [];
+  const set2: FrameBatchResult[] = [];
+  // Reproducibility compares complete passes, each with the same warm-up.
+  for (const set of checkRepro ? [set1, set2] : [set1]) {
+    if (!options.skipPreWarmup) {
+      const winWithGc = window as Window & { gc?: () => void };
+      if (typeof winWithGc.gc === 'function') {
+        winWithGc.gc();
+        winWithGc.gc();
+      }
+      // Keep CPU P-core frequency and GPU command queue in steady state right after GC
+      for (let w = 0; w < 45; w++) {
+        prepared.poseAll(dt);
+        prepared.drawAll();
+      }
+    } else {
+      const settleFrames = options.settleFrames ?? 0;
+      for (let w = 0; w < settleFrames; w++) {
+        prepared.poseAll(dt);
+        prepared.drawAll();
+      }
+    }
+
+    if (timingProtocol === 'gpu-complete-v2') {
+      gl.finish();
+    }
+    for (let r = 0; r < runs; r++) {
+      set.push(await runPreparedFrames(measuredFrames, timingProtocol));
+    }
+  }
+  gl.finish();
+  return { set1, set2 };
+}
+
+export async function runInterleavedArmBatch(
+  arm: BenchArm,
+  measuredFrames: number,
+  checkRepro: boolean,
+  protocol: TimingProtocol = DEFAULT_TIMING_PROTOCOL,
+  settleFrames = 4,
+): Promise<{ set1: FrameBatchResult[]; set2: FrameBatchResult[] }> {
+  activatePreparedStage(arm);
+  return collectPreparedRuns(1, measuredFrames, checkRepro, protocol, {
+    skipPreWarmup: true,
+    settleFrames,
+  });
+}
 
 // This protocol shares one completion boundary. Arm samples are CPU submission,
 // never a partition of the blocking whole-frame completion time.
