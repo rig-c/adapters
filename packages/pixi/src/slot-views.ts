@@ -1,0 +1,345 @@
+import { ColorMatrixFilter, Mesh, MeshGeometry, Sprite, Texture, type BLEND_MODES, type Graphics } from 'pixi.js';
+import type { LiveNumbers } from '@rig-c/play';
+import { numberSource, numberOffset, numberCount, type DrawNumbers, type DrawSlot, type DrawMesh, type DrawRegion } from './live.ts';
+import type { PixiColorMatrix, ValidatedClip } from './validation.ts';
+
+interface GeometryState {
+  meshBatchMode: 'auto' | 'batch';
+  alwaysReuploadGeometry: boolean;
+  meshGeometryCount: number;
+  positionUploadCount: number;
+  uvUploadCount: number;
+  triangleUploadCount: number;
+  geometryUploadCount: number;
+}
+
+interface PreparedSlotCommon {
+  poolKey: string;
+  blendMode: BLEND_MODES;
+  color: number;
+  alpha: number;
+  darkMatrix: PixiColorMatrix | null;
+  clipPlan: ValidatedClip | null;
+}
+
+export interface PreparedSlotItem extends PreparedSlotCommon {
+  kind: 'region' | 'mesh';
+  slot: DrawSlot;
+  texture: Texture;
+}
+
+export interface MeshSlotEntry {
+  mesh: Mesh<MeshGeometry>;
+  geometry: MeshGeometry;
+  positions: Float32Array;
+  verticesRef: DrawNumbers | null;
+  uvsRef: LiveNumbers | null;
+  trianglesRef: LiveNumbers | null;
+  page: string | null;
+  pma: boolean | null;
+  texture: Texture | null;
+  darkFilter: ColorMatrixFilter | null;
+}
+
+export interface RegionSlotEntry {
+  sprite: Sprite;
+  darkFilter: ColorMatrixFilter | null;
+  uvsRef: LiveNumbers | null;
+  page: string | null;
+  pma: boolean | null;
+  texture: Texture | null;
+  c0: number;
+  c1: number;
+  c2: number;
+  c3: number;
+  c4: number;
+  c5: number;
+}
+
+export function destroySlotViews(
+  regions: Map<string, RegionSlotEntry>,
+  meshes: Map<string, MeshSlotEntry>,
+  masks: Graphics[],
+  regionTextures: Map<string, Texture>,
+): void {
+  for (const mask of masks) mask.destroy();
+  masks.length = 0;
+  for (const entry of regions.values()) {
+    entry.darkFilter?.destroy();
+    entry.sprite.destroy();
+  }
+  regions.clear();
+  for (const entry of meshes.values()) {
+    entry.darkFilter?.destroy();
+    entry.mesh.destroy();
+    entry.geometry.destroy(true);
+  }
+  meshes.clear();
+  for (const texture of regionTextures.values()) texture.destroy(false);
+  regionTextures.clear();
+}
+
+export function updateRegionView(
+  regions: Map<string, RegionSlotEntry>,
+  item: PreparedSlotItem,
+  slot: DrawRegion,
+): Sprite {
+  const { poolKey } = item;
+  let entry = regions.get(poolKey);
+  if (!entry) {
+    const sprite = new Sprite(Texture.EMPTY);
+    sprite.roundPixels = false;
+    entry = {
+      sprite,
+      darkFilter: null,
+      uvsRef: null,
+      page: null,
+      pma: null,
+      texture: null,
+      c0: NaN,
+      c1: NaN,
+      c2: NaN,
+      c3: NaN,
+      c4: NaN,
+      c5: NaN,
+    };
+    regions.set(poolKey, entry);
+  }
+  const { sprite } = entry;
+  if (sprite.label !== slot.slot) {
+    sprite.label = slot.slot;
+  }
+  const textureChanged = entry.texture !== item.texture;
+  if (textureChanged) {
+    sprite.texture = item.texture;
+  }
+  entry.uvsRef = slot.uvs;
+  entry.page = slot.page;
+  entry.pma = slot.pma;
+  entry.texture = item.texture;
+
+  applyColorAndBlend(entry, sprite, item);
+
+  // Apply the affine basis (a, b, c, d, tx, ty) directly via position,
+  // skew, and scale with rotation=0 rather than sprite.setFromMatrix(),
+  // because PixiJS Matrix.decompose zeroes skew when |skewX + skewY| < 1e-5,
+  // which would shift corners of large sprites by up to ~3.3e-5 px.
+  const corners = numberSource(slot.corners);
+  const cornerOffset = numberOffset(slot.corners);
+  const c0 = corners[cornerOffset + 0];
+  const c1 = corners[cornerOffset + 1];
+  const c2 = corners[cornerOffset + 2];
+  const c3 = corners[cornerOffset + 3];
+  const c4 = corners[cornerOffset + 4];
+  const c5 = corners[cornerOffset + 5];
+  if (
+    textureChanged ||
+    entry.c0 !== c0 ||
+    entry.c1 !== c1 ||
+    entry.c2 !== c2 ||
+    entry.c3 !== c3 ||
+    entry.c4 !== c4 ||
+    entry.c5 !== c5
+  ) {
+    entry.c0 = c0;
+    entry.c1 = c1;
+    entry.c2 = c2;
+    entry.c3 = c3;
+    entry.c4 = c4;
+    entry.c5 = c5;
+    const w = item.texture.orig.width;
+    const h = item.texture.orig.height;
+    const sblX = c0;
+    const sblY = -c1;
+    const sulX = c2;
+    const sulY = -c3;
+    const surX = c4;
+    const surY = -c5;
+    const a = (surX - sulX) / w;
+    const b = (surY - sulY) / w;
+    const c = (sblX - sulX) / h;
+    const d = (sblY - sulY) / h;
+    sprite.position.set(sulX, sulY);
+    sprite.rotation = 0;
+    sprite.skew.set(Math.atan2(c, d), Math.atan2(b, a));
+    sprite.scale.set(Math.sqrt(a * a + b * b), Math.sqrt(c * c + d * d));
+  }
+
+  return sprite;
+}
+
+export function updateMeshView(
+  meshes: Map<string, MeshSlotEntry>,
+  state: GeometryState,
+  liveInput: boolean,
+  livePositionsUnchanged: boolean,
+  item: PreparedSlotItem,
+  slot: DrawMesh,
+): Mesh<MeshGeometry> {
+  const { poolKey } = item;
+  const verts = slot.vertices;
+  const points = numberSource(verts);
+  const offset = numberOffset(verts);
+  const count = numberCount(verts);
+  let entry = meshes.get(poolKey);
+
+  if (!entry) {
+    const positions = new Float32Array(count);
+    for (let i = 0; i < count; i += 2) {
+      positions[i] = points[offset + i];
+      positions[i + 1] = points[offset + i + 1];
+    }
+    const uvs = new Float32Array(slot.uvs.length);
+    const indices = new Uint32Array(slot.triangles.length);
+    for (let i = 0; i < uvs.length; i++) uvs[i] = slot.uvs[i];
+    for (let i = 0; i < indices.length; i++) indices[i] = slot.triangles[i];
+    const geometry = new MeshGeometry({
+      positions,
+      uvs,
+      indices,
+    });
+    geometry.batchMode = state.meshBatchMode;
+    const mesh = new Mesh({
+      geometry,
+      texture: item.texture,
+      roundPixels: false,
+    });
+    // Keep Y-up Float32 positions, and reflect once through the host transform.
+    mesh.scale.y = -1;
+    state.meshGeometryCount++;
+    state.positionUploadCount++;
+    state.uvUploadCount++;
+    state.triangleUploadCount++;
+    state.geometryUploadCount = state.uvUploadCount + state.triangleUploadCount;
+
+    entry = {
+      mesh,
+      geometry,
+      positions,
+      verticesRef: verts,
+      uvsRef: slot.uvs,
+      trianglesRef: slot.triangles,
+      page: slot.page,
+      pma: slot.pma,
+      texture: item.texture,
+      darkFilter: null,
+    };
+    meshes.set(poolKey, entry);
+  } else {
+    // LiveFrame has a frame generation, not per-span dirtiness. A new pose
+    // conservatively uploads each mesh; a repeated unchanged lease skips it.
+    if (entry.positions.length !== count) {
+      const positions = new Float32Array(count);
+      for (let i = 0; i < count; i += 2) {
+        positions[i] = points[offset + i];
+        positions[i + 1] = points[offset + i + 1];
+      }
+      entry.positions = positions;
+      entry.geometry.positions = positions;
+      entry.verticesRef = verts;
+      state.positionUploadCount++;
+    } else if (liveInput) {
+      if (state.alwaysReuploadGeometry || !livePositionsUnchanged) {
+        const positions = entry.positions;
+        // Typed assignment converts Float64 to Float32 without a transient
+        // subarray view; checked leases keep the same indexed read boundary.
+        for (let i = 0; i < count; i++) positions[i] = points[offset + i];
+        entry.geometry.getBuffer('aPosition').update();
+        state.positionUploadCount++;
+      }
+      entry.verticesRef = verts;
+    } else {
+      const positions = entry.positions;
+      let changed = state.alwaysReuploadGeometry;
+      for (let i = 0; i < count; i += 2) {
+        const x = Math.fround(points[offset + i]);
+        const y = Math.fround(points[offset + i + 1]);
+        if (positions[i] !== x || positions[i + 1] !== y) {
+          positions[i] = x;
+          positions[i + 1] = y;
+          changed = true;
+        }
+      }
+      entry.verticesRef = verts;
+      if (changed) {
+        entry.geometry.getBuffer('aPosition').update();
+        state.positionUploadCount++;
+      }
+    }
+
+    // Read indexed values directly; retain GPU buffers across checked leases too.
+    if (state.alwaysReuploadGeometry || entry.uvsRef !== slot.uvs) {
+      let uvs = entry.geometry.uvs;
+      // A new static-array identity requests an upload under the snapshot
+      // contract, even when its values match. Keep the GPU buffer in place.
+      let changed = state.alwaysReuploadGeometry || entry.uvsRef !== slot.uvs;
+      if (uvs.length !== slot.uvs.length) {
+        uvs = new Float32Array(slot.uvs.length);
+        entry.geometry.uvs = uvs;
+        changed = true;
+      }
+      for (let i = 0; i < uvs.length; i++) {
+        const value = Math.fround(slot.uvs[i]);
+        if (uvs[i] !== value) { uvs[i] = value; changed = true; }
+      }
+      if (changed) { entry.geometry.getBuffer('aUV').update(); state.uvUploadCount++; }
+      entry.uvsRef = slot.uvs;
+    }
+    if (state.alwaysReuploadGeometry || entry.trianglesRef !== slot.triangles) {
+      let indices = entry.geometry.indices;
+      let changed = state.alwaysReuploadGeometry || entry.trianglesRef !== slot.triangles;
+      if (indices.length !== slot.triangles.length) {
+        indices = new Uint32Array(slot.triangles.length);
+        entry.geometry.indices = indices;
+        changed = true;
+      }
+      for (let i = 0; i < indices.length; i++) {
+        const value = slot.triangles[i];
+        if (indices[i] !== value) { indices[i] = value; changed = true; }
+      }
+      if (changed) { entry.geometry.indexBuffer.update(); state.triangleUploadCount++; }
+      entry.trianglesRef = slot.triangles;
+    }
+    state.geometryUploadCount = state.uvUploadCount + state.triangleUploadCount;
+
+    entry.page = slot.page;
+    entry.pma = slot.pma;
+    entry.texture = item.texture;
+  }
+
+  const { mesh } = entry;
+  if (mesh.label !== slot.slot) {
+    mesh.label = slot.slot;
+  }
+  if (mesh.texture !== item.texture) {
+    mesh.texture = item.texture;
+  }
+  applyColorAndBlend(entry, mesh, item);
+
+  return mesh;
+}
+
+function applyColorAndBlend(
+  entry: { darkFilter: ColorMatrixFilter | null },
+  view: Sprite | Mesh<MeshGeometry>,
+  item: PreparedSlotCommon,
+): void {
+  if (item.darkMatrix !== null) {
+    if (!entry.darkFilter) {
+      entry.darkFilter = new ColorMatrixFilter();
+    }
+    entry.darkFilter.matrix = item.darkMatrix;
+    entry.darkFilter.blendMode = item.blendMode;
+    if (view.tint !== 0xffffff) view.tint = 0xffffff;
+    if (view.alpha !== 1) view.alpha = 1;
+    if (view.blendMode !== 'normal') view.blendMode = 'normal';
+    view.filters = [entry.darkFilter];
+  } else {
+    if (view.filters && view.filters.length > 0) {
+      view.filters = [];
+    }
+    if (view.tint !== item.color) view.tint = item.color;
+    if (view.alpha !== item.alpha) view.alpha = item.alpha;
+    if (view.blendMode !== item.blendMode) view.blendMode = item.blendMode;
+  }
+}
