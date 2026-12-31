@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.0](https://github.com/rig-c/adapters/compare/pixi-v0.2.0...pixi-v0.3.0) (2027-01-01)
+
+
+### Features
+
+* **pixi:** pass the tracks option to the player and document several tracks ([#167](https://github.com/rig-c/adapters/pull/167)) ([427b954](https://github.com/rig-c/adapters/commit/427b95440a02e89a108271d38d79accb04b5b712))
+* **pixi:** route ineligible direct-view frames to per-slot rendering ([#153](https://github.com/rig-c/adapters/pull/153)) ([51f1389](https://github.com/rig-c/adapters/commit/51f138934e0f9e73cb01276e5274e8b1289dfa2a))
+* **pixi:** direct view and render pipe in PixiRig behind an internal switch ([#149](https://github.com/rig-c/adapters/pull/149)) ([69eadc8](https://github.com/rig-c/adapters/commit/69eadc88fffa1c0f087e09abdb76b59aa768427c))
+
+
+### Performance Improvements
+
+* **shared, pixi:** cut certified live-frame and Pixi submission hot-path overhead ([#201](https://github.com/rig-c/adapters/pull/201)) ([b48dba4](https://github.com/rig-c/adapters/commit/b48dba41236a15be51d1365e3c6361bfc180710f)), closes [#200](https://github.com/rig-c/adapters/issues/200)
+
+
+### Bug Fixes
+
+* **shared:** validate retained live spans and refresh mutable geometry ([#197](https://github.com/rig-c/adapters/pull/197)) ([1f9fb10](https://github.com/rig-c/adapters/commit/1f9fb10fd05e430fb3c6a17fef61e1f36e931ddd))
+* **pixi:** reject direct buffer overflow and separate view routing and batching ([#195](https://github.com/rig-c/adapters/pull/195)) ([d6bdf89](https://github.com/rig-c/adapters/commit/d6bdf891ad6f6d223c937d683b0cd53c13c75d3b))
+* **pixi:** reject inherited blend modes and split renderer and rig responsibilities ([#189](https://github.com/rig-c/adapters/pull/189)) ([5154d0a](https://github.com/rig-c/adapters/commit/5154d0aa4ae91cc015683e620948f96bcda784f5))
+* **shared, three:** retained frames keep the snapshot's dark key order ([#140](https://github.com/rig-c/adapters/pull/140)) ([e69997a](https://github.com/rig-c/adapters/commit/e69997a300b03acb26862d7cee0f19b48e4709b8))
+
 ## [0.2.0](https://github.com/rig-c/adapters/compare/pixi-v0.1.8...pixi-v0.2.0) (2026-11-01)
 
 

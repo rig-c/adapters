@@ -89,6 +89,9 @@ for (const [name, mutate, refusal] of [
 }
 console.log('[bar6:publication-gates] disabled, self-hosted and each absent OIDC field refused; token-free context fixture accepted; private/unknown path refused; gate/OIDC/runner/npm/token mutants RED; PASS');
 
+const pixiVersion = publishable().find((item) => item.name === '@rig-c/pixi').version;
+const [pixiMajor, pixiMinor, pixiPatch] = pixiVersion.split('.').map(Number);
+const pixiTag = `pixi-v${pixiVersion}`;
 const publication = mkdtempSync(join(tmpdir(), 'adapters-publication-'));
 try {
   const calls = join(publication, 'calls.json');
@@ -103,7 +106,7 @@ try {
   chmodSync(npm, 0o755);
   const env = { ...process.env, PATH: `${publication}:${process.env.PATH}`, PUBLICATION_CALLS: calls };
   for (const field of [...Object.keys(oidc), 'NODE_AUTH_TOKEN', 'NPM_TOKEN']) delete env[field];
-  const execute = (context) => Bun.spawnSync([process.execPath, join(root, 'scripts/release-plan.mjs'), '--execute'], { env: { ...env, GITHUB_REF: 'refs/tags/pixi-v0.2.0', GITHUB_EVENT_NAME: 'push', GITHUB_SHA: sha, GITHUB_REPOSITORY: 'rig-c/adapters', ...context }, stdout: 'pipe', stderr: 'pipe' });
+  const execute = (context) => Bun.spawnSync([process.execPath, join(root, 'scripts/release-plan.mjs'), '--execute'], { env: { ...env, GITHUB_REF: `refs/tags/${pixiTag}`, GITHUB_EVENT_NAME: 'push', GITHUB_SHA: sha, GITHUB_REPOSITORY: 'rig-c/adapters', ...context }, stdout: 'pipe', stderr: 'pipe' });
   const missingRunner = { ...oidc };
   delete missingRunner.RUNNER_ENVIRONMENT;
   for (const [context, refusal] of [[{}, /PUBLISH_DISABLED/], [{ ADAPTERS_PUBLISH_ENABLED: 'true' }, /PUBLISH_PROVENANCE/], [missingRunner, /PUBLISH_PROVENANCE/], [{ ...oidc, RUNNER_ENVIRONMENT: 'self-hosted' }, /PUBLISH_PROVENANCE/]]) {
@@ -121,7 +124,7 @@ try {
 }
 
 const sha = 'a'.repeat(40);
-const context = { GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/tags/pixi-v0.2.0', GITHUB_SHA: sha, GITHUB_REPOSITORY: 'rig-c/adapters' };
+const context = { GITHUB_EVENT_NAME: 'push', GITHUB_REF: `refs/tags/${pixiTag}`, GITHUB_SHA: sha, GITHUB_REPOSITORY: 'rig-c/adapters' };
 function commandFixture({ versions = ['0.1.0'], remote = sha, head = sha, ancestor = true } = {}) {
   return (bin, args) => {
     if (bin === 'gh') return remote;
@@ -146,9 +149,9 @@ for (const [env, fixture, refusal] of [
   [context, { remote: 'b'.repeat(40) }, /PROVENANCE_SHA_MISMATCH/],
   [context, { head: 'b'.repeat(40) }, /PROVENANCE_SHA_MISMATCH/],
   [context, { ancestor: false }, /RELEASE_TAG_NOT_ON_MAIN/],
-  [{ ...context, GITHUB_REF: 'refs/tags/pixi-v0.3.0' }, {}, /RELEASE_TAG_VERSION_MISMATCH/],
-  [context, { versions: ['0.2.0'] }, /RELEASE_ALREADY_PUBLISHED/],
-  [context, { versions: ['0.10.0'] }, /RELEASE_BELOW_LATEST/],
+  [{ ...context, GITHUB_REF: `refs/tags/pixi-v${pixiMajor}.${pixiMinor}.${pixiPatch + 1}` }, {}, /RELEASE_TAG_VERSION_MISMATCH/],
+  [context, { versions: [pixiVersion] }, /RELEASE_ALREADY_PUBLISHED/],
+  [context, { versions: [`${pixiMajor + 1}.0.0`] }, /RELEASE_BELOW_LATEST/],
   [context, { versions: {} }, /RELEASE_REGISTRY/],
 ]) assert.throws(() => validateRelease(env, root, commandFixture(fixture)), refusal);
 assert.throws(() => validateRelease(context, root, (bin, args, options) => {

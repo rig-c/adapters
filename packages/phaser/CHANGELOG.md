@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.1](https://github.com/rig-c/adapters/compare/phaser-v0.2.0...phaser-v0.2.1) (2027-01-01)
+
+
+### Performance Improvements
+
+* **shared, phaser:** use certified live-frame validation fast path ([#201](https://github.com/rig-c/adapters/pull/201)) ([b48dba4](https://github.com/rig-c/adapters/commit/b48dba41236a15be51d1365e3c6361bfc180710f)), closes [#200](https://github.com/rig-c/adapters/issues/200)
+
+
+### Bug Fixes
+
+* **shared:** validate retained live spans and refresh mutable geometry ([#197](https://github.com/rig-c/adapters/pull/197)) ([1f9fb10](https://github.com/rig-c/adapters/commit/1f9fb10fd05e430fb3c6a17fef61e1f36e931ddd))
+* **adapters:** validate Phaser and Three boundaries and split Three rendering ([#188](https://github.com/rig-c/adapters/pull/188)) ([ac2391f](https://github.com/rig-c/adapters/commit/ac2391f6dac68df97f8bb44561a1bc701fcf3e14))
+* **shared, three:** retained frames keep the snapshot's dark key order ([#140](https://github.com/rig-c/adapters/pull/140)) ([e69997a](https://github.com/rig-c/adapters/commit/e69997a300b03acb26862d7cee0f19b48e4709b8))
+
 ## [0.2.0](https://github.com/rig-c/adapters/compare/phaser-v0.1.3...phaser-v0.2.0) (2026-11-01)
 
 
