@@ -1,3 +1,4 @@
+import './bench-192-boundaries.spec.mjs';
 import { test, expect } from '@playwright/test';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
