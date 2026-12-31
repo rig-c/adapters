@@ -39,6 +39,7 @@ export function beginPreparation(arm: BenchArm, keepPrepared?: boolean): void {
     if (existingForArm) {
       existingForArm.dispose();
       preparedStages.delete(arm);
+      if (activePreparedStage === existingForArm) activePreparedStage = null;
     }
   }
 }

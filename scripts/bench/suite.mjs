@@ -1,54 +1,21 @@
-import { parseTimingProtocol, assertTimingProtocolRows, timingProtocolDescription } from '../../bench/timing-protocol.ts';
+import { parseTimingProtocol, timingProtocolDescription } from '../../bench/timing-protocol.ts';
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { arch, cpus, platform, release, totalmem } from 'node:os';
 import { resolve } from 'node:path';
-import { chromium } from '@playwright/test';
 import { root } from '../workspaces.mjs';
 import { measureBundles, prepareCompareBundle } from './bundles.mjs';
 import { verifyBenchDiskAssets, verifyRefusalMutantOnDisk } from './disk.mjs';
-import { computePairedFrameTable, evaluateBar1DrawCalls, median, quantile } from './statistics.mjs';
+import { BENCH_CHROMIUM_ARGS, withBenchSession } from './session.mjs';
+import { checkBrowser, checkDrawCalls } from './suite-checks.mjs';
+import { collectFrames, collectLoads } from './sampling.mjs';
 
-export const BENCH_CHROMIUM_ARGS = Object.freeze([
-  '--enable-gpu',
-  '--ignore-gpu-blocklist',
-  '--js-flags=--expose-gc',
-  '--enable-precise-memory-info',
-  '--disable-renderer-backgrounding',
-  '--disable-background-timer-throttling',
-  '--disable-backgrounding-occluded-windows',
-]);
+export { BENCH_CHROMIUM_ARGS };
 
-async function allocatePort() {
-  const srv = createServer();
-  await new Promise((res) => srv.listen(0, '127.0.0.1', res));
-  const addr = srv.address();
-  if (!addr || typeof addr === 'string') throw new Error('BENCH_PORT: failed to allocate TCP port');
-  const port = addr.port;
-  await new Promise((res) => srv.close(() => res()));
-  return port;
-}
-
-async function startViteServer(port) {
-  const child = spawn(
-    'bunx',
-    ['--no-install', 'vite', '--host', '127.0.0.1', '--port', String(port), '--strictPort'],
-    { cwd: root, stdio: 'ignore', env: { ...process.env, RIG_BENCH: '1' } },
-  );
-  const url = `http://127.0.0.1:${port}/bench/index.html`;
-  const deadline = Date.now() + 20_000;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(url);
-      if (res.ok) return { child, baseUrl: `http://127.0.0.1:${port}` };
-    } catch {
-      // wait for server
-    }
-    await new Promise((r) => setTimeout(r, 150));
+function requireCount(name, value, minimum) {
+  if (!Number.isSafeInteger(value) || value < minimum) {
+    throw new Error(`BENCH_WORKLOAD: ${name} found ${value}, needed integer >= ${minimum}`);
   }
-  child.kill('SIGTERM');
-  throw new Error(`BENCH_SERVER_TIMEOUT: Vite server did not start on port ${port}`);
 }
 
 export async function runBenchmarkSuite(options = {}) {
@@ -58,6 +25,18 @@ export async function runBenchmarkSuite(options = {}) {
   const runs = options.runs ?? 5;
   const warmupFrames = options.warmupFrames ?? 60;
   const measuredFrames = options.measuredFrames ?? 300;
+  requireCount('runs', runs, 1);
+  requireCount('warmupFrames', warmupFrames, 0);
+  requireCount('measuredFrames', measuredFrames, 1);
+  if (!Array.isArray(instanceCounts) || !instanceCounts.length) {
+    throw new Error(`BENCH_WORKLOAD: instanceCounts found ${instanceCounts}, needed nonempty array`);
+  }
+  for (const count of instanceCounts) requireCount('instanceCounts', count, 1);
+  for (const skeleton of skeletons) {
+    if (skeleton !== 'raptor' && skeleton !== 'spineboy') {
+      throw new Error(`BENCH_SKELETON_UNKNOWN: ${skeleton}, expected spineboy or raptor`);
+    }
+  }
   const compareBundleInput = options.compareBundle ?? null;
   const compareBundleInfo = compareBundleInput
     ? await prepareCompareBundle(compareBundleInput)
@@ -97,15 +76,7 @@ export async function runBenchmarkSuite(options = {}) {
       includingPixiHost: compareBundleInfo.includingPixiHost,
     };
   }
-  const port = await allocatePort();
-  const { child: server, baseUrl } = await startViteServer(port);
-
-  const browser = await chromium.launch({
-    headless: true,
-    args: [...BENCH_CHROMIUM_ARGS],
-  });
-
-  try {
+  return withBenchSession(async (browser, baseUrl) => {
     const context = await browser.newContext({
       viewport: { width: 900, height: 640 },
       deviceScaleFactor: 1,
@@ -137,67 +108,7 @@ export async function runBenchmarkSuite(options = {}) {
 
     const gpu = await page.evaluate(() => window.__rigBench.getGpuInfo());
 
-    // Bar 3 browser-level missing asset mutant
-    const browserRefusalMutant = await page.evaluate(async () => {
-      try {
-        await window.__rigBench.verifyAssets('spineboy', '/bench-missing-dir');
-        return { pass: false, message: 'did not throw' };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return {
-          pass: message.includes('BENCH_ASSET_MISSING: spineboy'),
-          message,
-        };
-      }
-    });
-    if (!browserRefusalMutant.pass) {
-      throw new Error(
-        `BENCH_MUTANT_SURVIVED: browser verifyAssets mutant did not refuse by name (${browserRefusalMutant.message})`,
-      );
-    }
-
-    // Bar 1: Correctness check first + negative control mutant
-    const correctness = {};
-    for (const skeleton of skeletons) {
-      const positive = await page.evaluate(
-        (s) => window.__rigBench.checkCorrectness(s, { times: [0, 0.35, 0.7], mutant: 'none', arm: 'rig-c-pixi' }),
-        skeleton,
-      );
-      if (!positive.pass) {
-        throw new Error(
-          `BENCH_CORRECTNESS_FAILED: ${skeleton} failed Bar 1 correctness check before benchmark: ${JSON.stringify(positive)}`,
-        );
-      }
-      const mutant = await page.evaluate(
-        (s) => window.__rigBench.checkCorrectness(s, { times: [0, 0.35, 0.7], mutant: 'time-offset', arm: 'rig-c-pixi' }),
-        skeleton,
-      );
-      if (mutant.pass) {
-        throw new Error(
-          `BENCH_MUTANT_SURVIVED: ${skeleton} time-offset mutant passed Bar 1 correctness check: ${JSON.stringify(mutant)}`,
-        );
-      }
-      let comparePositive = null;
-      if (compareBundleInfo) {
-        comparePositive = await page.evaluate(
-          (s) =>
-            window.__rigBench.checkCorrectness(s, {
-              times: [0, 0.35, 0.7],
-              mutant: 'none',
-              arm: 'rig-c-pixi-compare',
-            }),
-          skeleton,
-        );
-        if (!comparePositive.pass) {
-          throw new Error(
-            `BENCH_CORRECTNESS_FAILED: ${skeleton} (rig-c-pixi-compare) failed Bar 1 correctness check before benchmark: ${JSON.stringify(comparePositive)}`,
-          );
-        }
-      }
-      correctness[skeleton] = comparePositive
-        ? { positive, mutant, comparePositive }
-        : { positive, mutant };
-    }
+    const { browserRefusalMutant, correctness } = await checkBrowser(page, skeletons, compareBundleInfo);
 
     if (options.poseSplit) {
       const drawCallMutants = await page.evaluate(() => window.__rigBench.checkDrawCallMutants());
@@ -259,203 +170,11 @@ export async function runBenchmarkSuite(options = {}) {
       };
     }
 
-    // Pre-warm V8 TurboFan JIT and WebGL batcher buffer pools up to max instance count
-    const maxWarmInstances = Math.max(...instanceCounts);
-    for (const skeleton of skeletons) {
-      for (const arm of arms) {
-        await page.evaluate(
-          ({ s, a, maxCount }) => window.__rigBench.prepareBenchmarkStage(s, a, maxCount, 90),
-          { s: skeleton, a: arm, maxCount: maxWarmInstances },
-        );
-        await page.evaluate((protocol) => window.__rigBench.runPreparedFrames(90, protocol), timingProtocol);
-        await page.evaluate(() => window.__rigBench.disposePreparedStage());
-      }
-    }
-
-    const toRowSummary = (
-      skeleton,
-      arm,
-      instances,
-      runP50s,
-      runP95s,
-      runMeans,
-      runPoseP50s,
-      runDrawP50s,
-      drawCallsPerFrame,
-      trianglesPerFrame,
-    ) => ({
-      timingProtocol,
-      interleaving: 'ABAB',
-      skeleton,
-      arm,
-      instances,
-      runs,
-      warmupFrames,
-      measuredFrames,
-      durationSeconds: Number((measuredFrames / 60).toFixed(2)),
-      p50Ms: median(runP50s),
-      p95Ms: median(runP95s),
-      meanMs: median(runMeans),
-      poseP50Ms: median(runPoseP50s),
-      drawP50Ms: median(runDrawP50s),
-      runP50sMs: runP50s,
-      runP95sMs: runP95s,
-      drawCallsPerFrame,
-      trianglesPerFrame,
-      heapUsedBytes: 0,
-      heapDeltaBytes: 0,
+    const { frameRows, secondFrameRows, pairedFrameTable, secondPairedFrameTable } = await collectFrames(page, arms, {
+      skeletons, instanceCounts, runs, warmupFrames, measuredFrames, timingProtocol, checkRepro: options.checkRepro,
     });
-
-    // Pass 1: Frame time & draw calls across instance counts (ABAB interleaved per skeleton x instance row)
-    const frameRows = [];
-    const secondFrameRows = options.checkRepro ? [] : null;
-    for (const skeleton of skeletons) {
-      for (const instances of instanceCounts) {
-        const collectedByArm = new Map(
-          arms.map((arm) => [arm, { set1: [], set2: [] }]),
-        );
-        for (const arm of arms) {
-          await page.evaluate(
-            ({ s, a, count, warmup }) =>
-              window.__rigBench.prepareBenchmarkStage(s, a, count, warmup, '/bench', {
-                keepPrepared: true,
-              }),
-            { s: skeleton, a: arm, count: instances, warmup: warmupFrames },
-          );
-        }
-        for (let r = 0; r < runs; r++) {
-          for (const arm of arms) {
-            const { set1, set2 } = await page.evaluate(
-              ({ a, frames, repro, protocol }) =>
-                window.__rigBench.runInterleavedArmBatch(a, frames, repro, protocol),
-              {
-                a: arm,
-                frames: measuredFrames,
-                repro: Boolean(secondFrameRows),
-                protocol: timingProtocol,
-              },
-            );
-            assertTimingProtocolRows(timingProtocol, set1);
-            if (secondFrameRows) assertTimingProtocolRows(timingProtocol, set2);
-            const bucket = collectedByArm.get(arm);
-            bucket.set1.push(...set1);
-            if (secondFrameRows) bucket.set2.push(...set2);
-          }
-        }
-        await page.evaluate(() => window.__rigBench.disposePreparedStage());
-
-        for (const arm of arms) {
-          const { set1, set2 } = collectedByArm.get(arm);
-          const run1P50s = set1.map((b) => b.p50Ms);
-          const run1P95s = set1.map((b) => b.p95Ms);
-          const run1Means = set1.map((b) => b.meanMs);
-          const run1PoseP50s = set1.map((b) => b.poseP50Ms);
-          const run1DrawP50s = set1.map((b) => b.drawP50Ms);
-          const drawCallsPerFrame = set1[0]?.drawCallsPerFrame ?? 0;
-          const trianglesPerFrame = set1[0]?.trianglesPerFrame ?? 0;
-
-          frameRows.push(
-            toRowSummary(
-              skeleton,
-              arm,
-              instances,
-              run1P50s,
-              run1P95s,
-              run1Means,
-              run1PoseP50s,
-              run1DrawP50s,
-              drawCallsPerFrame,
-              trianglesPerFrame,
-            ),
-          );
-          if (secondFrameRows) {
-            const run2P50s = set2.map((b) => b.p50Ms);
-            const run2P95s = set2.map((b) => b.p95Ms);
-            const run2Means = set2.map((b) => b.meanMs);
-            const run2PoseP50s = set2.map((b) => b.poseP50Ms);
-            const run2DrawP50s = set2.map((b) => b.drawP50Ms);
-            secondFrameRows.push(
-              toRowSummary(
-                skeleton,
-                arm,
-                instances,
-                run2P50s,
-                run2P95s,
-                run2Means,
-                run2PoseP50s,
-                run2DrawP50s,
-                drawCallsPerFrame,
-                trianglesPerFrame,
-              ),
-            );
-          }
-        }
-      }
-    }
-
-    const pairedFrameTable = computePairedFrameTable(frameRows, arms);
-    const secondPairedFrameTable = secondFrameRows
-      ? computePairedFrameTable(secondFrameRows, arms)
-      : null;
-
-    // Issue #41 Bar 1: Assert unmutated rig-c-pixi draw calls first (spineboy === 1, raptor <= 3)
-    const bar1DrawCalls = evaluateBar1DrawCalls(frameRows, skeletons);
-    if (!bar1DrawCalls.pass) {
-      throw new Error(
-        `BENCH_BAR1_DRAW_CALLS_FAILED: unmutated rig-c-pixi exceeded Bar 1 draw-call limits: ${bar1DrawCalls.violations.join('; ')}`,
-      );
-    }
-    const bar1SyntheticMutant = evaluateBar1DrawCalls(
-      frameRows.map((r) =>
-        r.arm === 'rig-c-pixi' || r.arm === 'rig-c-pixi-compare'
-          ? { ...r, drawCallsPerFrame: r.drawCallsPerFrame + 10 } : r,
-      ),
-      skeletons,
-    );
-    if (bar1SyntheticMutant.pass) {
-      throw new Error(
-        'BENCH_MUTANT_SURVIVED: evaluateBar1DrawCalls passed when +10 draw calls were injected into rig-c-pixi rows',
-      );
-    }
-
-    // Negative control mutants for Issue #41 Bar 1 (per-instance RenderGroup & MeshGeometry batchMode 'auto')
-    const drawCallMutants = await page.evaluate(() => window.__rigBench.checkDrawCallMutants());
-    if (!drawCallMutants.pass) {
-      throw new Error(
-        `BENCH_MUTANT_SURVIVED: draw-call mutants did not break batching as expected: ${JSON.stringify(drawCallMutants)}`,
-      );
-    }
-
-    // Pass 2: Load time to first frame (cold network + PNG decode + WebGL upload, interleaved ABAB)
-    const loadResults = [];
-    for (const skeleton of skeletons) {
-      const loadByArm = new Map(
-        arms.map((arm) => [arm, { samples: [], drawCalls: 0 }]),
-      );
-      for (let r = 0; r < runs; r++) {
-        for (const arm of arms) {
-          const res = await page.evaluate(
-            ({ s, a, idx }) => window.__rigBench.measureLoadToFirstFrame(s, a, idx),
-            { s: skeleton, a: arm, idx: r },
-          );
-          const entry = loadByArm.get(arm);
-          entry.samples.push(res.loadMs);
-          entry.drawCalls = res.drawCalls;
-        }
-      }
-      for (const arm of arms) {
-        const entry = loadByArm.get(arm);
-        loadResults.push({
-          skeleton,
-          arm,
-          runs,
-          p50Ms: median(entry.samples),
-          p95Ms: quantile(entry.samples, 0.95),
-          samplesMs: entry.samples,
-          firstFrameDrawCalls: entry.drawCalls,
-        });
-      }
-    }
+    const drawCallMutants = await checkDrawCalls(page, frameRows, skeletons);
+    const loadResults = await collectLoads(page, arms, skeletons, runs);
 
     // Pass 3: JS heap after warm-up via CDP HeapProfiler.collectGarbage + Performance.getMetrics
     await page.evaluate(() => window.__rigBench.disposePreparedStage());
@@ -535,8 +254,5 @@ export async function runBenchmarkSuite(options = {}) {
       secondPairedFrameTable,
     };
     return report;
-  } finally {
-    await browser.close();
-    server.kill('SIGTERM');
-  }
+  });
 }

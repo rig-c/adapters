@@ -3,7 +3,6 @@ import { splitPose } from './pose-split.ts';
 import type { LiveFrame, PosedFrame } from '@rig-c/play';
 import type { PixiRig } from '@rig-c/pixi';
 import { Container, Matrix } from 'pixi.js';
-import { Physics, Spine } from '../tests/oracle/pixi-spine-bridge.ts';
 import type { BenchSkeleton, BenchArm, FrameBatchResult } from './bench-types.ts';
 import { CANVAS_WIDTH, CANVAS_HEIGHT, SKELETON_PLACEMENT, computePlacementGrid } from './placement.ts';
 import { getRenderer, getGpuInfo } from './gl.ts';
@@ -14,26 +13,17 @@ import {
   rigConstructor,
   registerCompareBundle,
   registerPrimaryBundle,
-  getCachedSpineOfficial,
   getCachedRigPlayModel,
-  createOfficialInstance,
   createRigInstance,
 } from './assets.ts';
-import {
-  WHOLE_CANVAS_MAE_LIMIT,
-  CONTENT_UNION_MAE_LIMIT,
-  BAD_RATIO_LIMIT,
-  CONTENT_MISMATCH_LIMIT,
-  readPixelsTopDown,
-  comparePixelBuffers,
-} from './pixels.ts';
+import { checkHalves } from './shared-canvas.ts';
+import { prepareOfficial, validateStage, warmAndStore } from './stage-setup.ts';
 import { checkCorrectness, measureLoadToFirstFrame, checkDrawCallMutants } from './checks.ts';
 import {
   type PreparedStage,
   activePreparedStage,
   getPreparedStage,
   beginPreparation,
-  storePreparedStage,
   activatePreparedStage,
   disposePreparedStage,
 } from './stages.ts';
@@ -65,89 +55,20 @@ export async function prepareBenchmarkStage(
   baseUrl = '/bench',
   options: { keepPrepared?: boolean; snapshotOnly?: boolean } = {},
 ): Promise<{ skeleton: BenchSkeleton; arm: BenchArm; instances: number; warmupFrames: number; drawCallsPerFrame: number; trianglesPerFrame: number }> {
+  validateStage(skeleton, arm, instances, warmupFrames);
   beginPreparation(arm, options.keepPrepared);
   const winWithGc = window as Window & { gc?: () => void };
   if (typeof winWithGc.gc === 'function') {
     winWithGc.gc();
   }
-  const { renderer, counters } = await getRenderer();
-  const gl = renderer.gl;
+  const context = await getRenderer();
+  if (arm === 'spine-pixi-v8') {
+    return prepareOfficial(skeleton, instances, warmupFrames, baseUrl, context);
+  }
+  const { renderer } = context;
   const placement = SKELETON_PLACEMENT[skeleton];
   const grid = computePlacementGrid(skeleton, instances);
-  const dt = 1 / 60;
   const stage = new Container();
-
-  if (arm === 'spine-pixi-v8') {
-    const official = await getCachedSpineOfficial(skeleton, baseUrl);
-    const spines: Spine[] = [];
-    for (const slot of grid) {
-      const spine = createOfficialInstance(
-        official.skeletonData,
-        placement.animation,
-        slot.x,
-        slot.y,
-        slot.scale,
-        slot.phase,
-      );
-      spines.push(spine);
-      stage.addChild(spine);
-    }
-    const resetPhase = (): void => {
-      for (let i = 0; i < spines.length; i++) {
-        const s = spines[i];
-        const phase = grid[i].phase;
-        s.skeleton.setupPose();
-        s.state.setAnimation(0, placement.animation, true);
-        s.update(0);
-        s.skeleton.updateWorldTransform(Physics.reset);
-        if (phase > 0) {
-          s.update(phase);
-        }
-      }
-    };
-    const poseAll = (stepDt: number): void => {
-      for (let i = 0; i < spines.length; i++) {
-        spines[i].update(stepDt);
-      }
-    };
-    const drawAll = (options: { clear?: boolean; transform?: Matrix } = {}): void => {
-      renderer.render({ container: stage, ...options });
-    };
-    for (let f = 0; f < warmupFrames; f++) {
-      poseAll(dt);
-      drawAll();
-    }
-    gl.finish();
-    counters.reset();
-    poseAll(dt);
-    drawAll();
-    gl.finish();
-    const drawCallsPerFrame = counters.drawCalls;
-    const trianglesPerFrame = counters.triangles;
-
-    let disposed = false;
-    const prepared: PreparedStage = {
-      skeleton,
-      arm,
-      instances,
-      warmupFrames,
-      stage,
-      resetPhase,
-      poseAll,
-      drawAll,
-      dispose() {
-        if (disposed) return;
-        disposed = true;
-        stage.removeChildren();
-        for (const s of spines) {
-          s.destroy({ children: true });
-        }
-        stage.destroy({ children: true });
-      },
-    };
-    storePreparedStage(prepared);
-    return { skeleton, arm, instances, warmupFrames, drawCallsPerFrame, trianglesPerFrame };
-  }
 
   const assets = await getCachedRigPlayModel(skeleton, baseUrl, arm);
   const rigs: PixiRig[] = [];
@@ -204,17 +125,6 @@ export async function prepareBenchmarkStage(
     }
     renderer.render({ container: stage, ...options });
   };
-  for (let f = 0; f < warmupFrames; f++) {
-    poseAll(dt);
-    drawAll();
-  }
-  gl.finish();
-  counters.reset();
-  poseAll(dt);
-  drawAll();
-  gl.finish();
-  const drawCallsPerFrame = counters.drawCalls;
-  const trianglesPerFrame = counters.triangles;
 
   let disposed = false;
   const prepared: PreparedStage = {
@@ -228,7 +138,7 @@ export async function prepareBenchmarkStage(
     acquisitionPath: snapshotOnly ? 'snapshot' : 'live',
     splitPose: (stepDt) => splitPose(rigs, posedFrames, stepDt, () => performance.now()),
     poserCounts: () => {
-      const counts: Record<string, number> = {};
+      const counts: Record<string, number> = Object.create(null);
       for (const rig of rigs) counts[rig.player.poser] = (counts[rig.player.poser] ?? 0) + 1;
       return counts;
     },
@@ -243,8 +153,7 @@ export async function prepareBenchmarkStage(
       stage.destroy({ children: true });
     },
   };
-  storePreparedStage(prepared);
-  return { skeleton, arm, instances, warmupFrames, drawCallsPerFrame, trianglesPerFrame };
+  return warmAndStore(prepared, context);
 }
 
 export async function runPreparedFrames(
@@ -252,6 +161,9 @@ export async function runPreparedFrames(
   protocol: TimingProtocol = DEFAULT_TIMING_PROTOCOL,
 ): Promise<FrameBatchResult> {
   const timingProtocol = parseTimingProtocol(protocol);
+  if (!Number.isSafeInteger(measuredFrames) || measuredFrames < 1) {
+    throw new Error(`BENCH_WORKLOAD: measuredFrames found ${measuredFrames}, needed integer >= 1`);
+  }
   if (!activePreparedStage) {
     throw new Error('BENCH_STAGE_NOT_PREPARED: call prepareBenchmarkStage() before runPreparedFrames()');
   }
@@ -298,6 +210,12 @@ export async function collectPreparedRuns(
   options: { skipPreWarmup?: boolean; settleFrames?: number } = {},
 ): Promise<{ set1: FrameBatchResult[]; set2: FrameBatchResult[] }> {
   const timingProtocol = parseTimingProtocol(protocol);
+  for (const [name, value, minimum] of [['runs', runs, 1], ['measuredFrames', measuredFrames, 1],
+    ['settleFrames', options.settleFrames ?? 0, 0]] as const) {
+    if (!Number.isSafeInteger(value) || value < minimum) {
+      throw new Error(`BENCH_WORKLOAD: ${name} found ${value}, needed integer >= ${minimum}`);
+    }
+  }
   if (!activePreparedStage) {
     throw new Error('BENCH_STAGE_NOT_PREPARED: call prepareBenchmarkStage() before collectPreparedRuns()');
   }
@@ -403,7 +321,6 @@ export async function runSameFramePair(
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
   };
-  const halves: Array<{ time: number; arm: BenchArm; pass: boolean; wholeCanvasMae: number; contentUnionMae: number; badRatio: number; contentMismatch: number }> = [];
   try {
     for (const arm of arms) {
       await prepareBenchmarkStage(skeleton, arm, instances, 0, '/bench', { keepPrepared: true });
@@ -412,33 +329,7 @@ export async function runSameFramePair(
       scene.addChild(stage.stage);
     }
     renderer.resize(CANVAS_WIDTH * 2, CANVAS_HEIGHT);
-    // Compare each shared half to its isolated arm at the same phase and
-    // placement. The existing cross-runtime oracle also runs before CLI sampling.
-    for (const time of [0, 0.35, 0.7]) {
-      for (const stage of prepared) { stage.resetPhase(); stage.poseAll(time); }
-      clear();
-      drawArm(0); drawArm(1); gl.finish();
-      const combined = readPixelsTopDown(gl, CANVAS_WIDTH * 2, CANVAS_HEIGHT);
-      for (let i = 0; i < 2; i++) {
-        const half = new Uint8Array(CANVAS_WIDTH * CANVAS_HEIGHT * 4);
-        for (let y = 0; y < CANVAS_HEIGHT; y++) {
-          const start = (y * CANVAS_WIDTH * 2 + i * CANVAS_WIDTH) * 4;
-          half.set(combined.subarray(start, start + CANVAS_WIDTH * 4), y * CANVAS_WIDTH * 4);
-        }
-        clear(); drawArm(i); gl.finish();
-        const isolated = readPixelsTopDown(gl, CANVAS_WIDTH * 2, CANVAS_HEIGHT);
-        const reference = new Uint8Array(half.length);
-        for (let y = 0; y < CANVAS_HEIGHT; y++) {
-          const start = (y * CANVAS_WIDTH * 2 + i * CANVAS_WIDTH) * 4;
-          reference.set(isolated.subarray(start, start + CANVAS_WIDTH * 4), y * CANVAS_WIDTH * 4);
-        }
-        const diff = comparePixelBuffers(half, reference, CANVAS_WIDTH, CANVAS_HEIGHT);
-        const pass = diff.contentUnion > 0 && diff.wholeCanvasMae <= WHOLE_CANVAS_MAE_LIMIT &&
-          diff.contentUnionMae <= CONTENT_UNION_MAE_LIMIT && diff.badRatio <= BAD_RATIO_LIMIT && diff.contentMismatch <= CONTENT_MISMATCH_LIMIT;
-        halves.push({ time, arm: arms[i], pass, wholeCanvasMae: diff.wholeCanvasMae, contentUnionMae: diff.contentUnionMae, badRatio: diff.badRatio, contentMismatch: diff.contentMismatch });
-      }
-    }
-    if (!halves.every(h => h.pass)) throw new Error(`BENCH_SAME_FRAME_PIXELS: ${JSON.stringify(halves)}`);
+    const halves = checkHalves(gl, prepared, arms, clear, drawArm);
     for (const stage of prepared) stage.resetPhase();
     for (let f = -warmup; f < count; f++) {
       const order = (f % 2 === 0) ? [0, 1] : [1, 0];
