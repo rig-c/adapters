@@ -1,4 +1,6 @@
 import type { LiveAttachment, LiveFrame, LiveNumbers, PosedClip, PosedFrame, PosedMesh, PosedRegion, PosedSlot } from '@rig-c/play';
+import { attachmentAt, checkFrame, checkRetained, frozenData, spanToken } from './live-validation.ts';
+export { isImmutableSpan } from './live-validation.ts';
 
 export type DrawClip = Omit<PosedClip, 'polygon'> & { polygon: LiveNumbers };
 type Common = { tint: DrawNumbers; dark?: LiveNumbers; clip?: DrawClip };
@@ -8,53 +10,6 @@ export type DrawMesh = Omit<PosedMesh, 'z' | 'vertices' | 'uvs' | 'triangles' | 
 };
 export type DrawSlot = DrawRegion | DrawMesh;
 const EMPTY: LiveNumbers = Object.freeze([]);
-const immutableLengths = new WeakSet<object>();
-const immutableSpans = new WeakSet<object>();
-const immutableMetadata = new WeakSet<LiveAttachment>();
-const IDENTITY_FIELDS = ['slot', 'slotIndex', 'attachment', 'skin', 'placeholder', 'kind', 'region', 'page', 'pma', 'blend', 'offset', 'count'];
-
-/** True only for frozen numeric arrays or checked live-lease readonly spans; mutable snapshot arrays return false. */
-export function isImmutableSpan(value: LiveNumbers, indexed: boolean): boolean {
-  if (!value || typeof value !== 'object') return false;
-  if (immutableSpans.has(value)) return true;
-  if (Object.isFrozen(value) && Array.isArray(value)) {
-    const descriptors = Object.getOwnPropertyDescriptors(value);
-    for (let i = 0; i < value.length; i++) {
-      const d = descriptors[i];
-      if (!d || !('value' in d) || typeof d.value !== 'number') return false;
-    }
-    immutableSpans.add(value);
-    return true;
-  }
-  if (!indexed || value.length === 0) return false;
-  const d0 = Object.getOwnPropertyDescriptor(value, 0);
-  return Boolean(d0 && (!d0.writable || 'get' in d0));
-}
-
-/** Frozen own primitive fields cannot change through a prototype or getter. */
-function frozenData(value: LiveAttachment): boolean {
-  if (immutableMetadata.has(value)) return true;
-  if (!Object.isFrozen(value)) return false;
-  const descriptors = Object.getOwnPropertyDescriptors(value);
-  if (!IDENTITY_FIELDS.every(key => {
-    const descriptor = descriptors[key];
-    return descriptor && 'value' in descriptor &&
-      (descriptor.value === null || !['object', 'function'].includes(typeof descriptor.value));
-  })) return false;
-  immutableMetadata.add(value);
-  return true;
-}
-
-function numbers(value: LiveNumbers, owner: string, field: string, slot?: string): void {
-  if (value && typeof value === 'object' && immutableLengths.has(value)) return;
-  if (!value || typeof value !== 'object' || !Number.isInteger(value.length) || value.length < 0) {
-    throw new Error(`${owner}: live ${slot === undefined ? field : `slot "${slot}" ${field}`} needs an indexed buffer with nonnegative integer length`);
-  }
-  // Only the length invariant is cached. Numeric contents are still validated
-  // by the renderer, and a replaced dark/clip buffer takes this check anew.
-  const length = Object.getOwnPropertyDescriptor(value, 'length');
-  if (length && 'value' in length && !length.writable && !length.configurable && Object.isFrozen(value)) immutableLengths.add(value);
-}
 
 /** Internal span, with no per-coordinate properties, accessors or proxies. */
 export class NumberSpan {
@@ -83,39 +38,21 @@ export class LiveDrawViews {
 
   read(frame: LiveFrame): readonly DrawSlot[] {
     void frame.generation; // Checked stale leases refuse before scene mutation.
-    const { drawOrder, vertices, tint, attachments, count } = frame;
+    const { vertices, tint, count } = frame;
     const owner = this.owner;
-    numbers(drawOrder, owner, 'drawOrder'); numbers(vertices, owner, 'vertices'); numbers(tint, owner, 'tint');
-    if (!Number.isInteger(count) || count < 0 || count > drawOrder.length) {
-      throw new Error(`${owner}: live frame count=${count} needs an integer in 0..${drawOrder.length}`);
-    }
+    checkFrame(frame, owner);
     for (let i = 0; i < count; i++) {
-      const index = drawOrder[i];
-      const attachment = attachments[index];
-      if (!Number.isInteger(index) || !attachment || (attachment.kind !== 'region' && attachment.kind !== 'mesh')) {
-        throw new Error(`${owner}: live drawOrder[${i}]=${index} needs a region or mesh attachment`);
-      }
-      const a = attachment;
+      const a = attachmentAt(frame, i, owner);
       let identity = this.validated.get(a) ?? 0;
       if (identity === 0) {
         if (typeof a.slot !== 'string' || a.slot.length === 0 || typeof a.page !== 'string' || a.page.length === 0 ||
             (a.kind === 'region' && (typeof a.region !== 'string' || a.region.length === 0))) {
           throw new Error(`${owner}: live slot "${a.slot}" needs named slot, page and region metadata`);
         }
-        if (!Number.isInteger(a.offset) || !Number.isInteger(a.count) || a.offset < 0 || a.count < 0 ||
-            !Number.isInteger(a.slotIndex) || a.slotIndex < 0) {
-          throw new Error(`${owner}: live slot "${a.slot}" has invalid vertex span ${a.offset}+${a.count} or tint slotIndex=${a.slotIndex}`);
-        }
         if (frozenData(a)) {
           identity = this.nextIdentity++;
           this.validated.set(a, identity);
         }
-      }
-      numbers(a.uvs, owner, 'uvs', a.slot); numbers(a.triangles, owner, 'triangles', a.slot);
-      if (a.dark !== null) numbers(a.dark, owner, 'dark', a.slot);
-      if (a.clip !== null) numbers(a.clip.polygon, owner, 'clip.polygon', a.slot);
-      if (a.offset + a.count > vertices.length || a.slotIndex * 4 + 4 > tint.length) {
-        throw new Error(`${owner}: live slot "${a.slot}" has invalid vertex span ${a.offset}+${a.count} or tint slotIndex=${a.slotIndex}`);
       }
       let row = this.rows[i];
       if (!row || row.slot.kind !== a.kind || row.points.count !== a.count) {
@@ -159,7 +96,7 @@ export class LiveDrawViews {
 }
 
 function identity(a: LiveAttachment): string {
-  return JSON.stringify([a.slotIndex, a.slot, a.skin, a.placeholder, a.attachment, a.kind, a.page, a.region]);
+  return JSON.stringify([a.slotIndex, a.slot, a.skin, a.placeholder, a.attachment, a.kind, a.page, a.region, a.pma, a.blend]);
 }
 
 function templateFromAttachment(a: LiveAttachment): PosedSlot {
@@ -179,7 +116,7 @@ function templateFromAttachment(a: LiveAttachment): PosedSlot {
         corners: [],
         page: a.page ?? '',
         pma: a.pma,
-        uvs: Array.from(a.uvs),
+        uvs: [],
       }
     : {
         ...common,
@@ -187,11 +124,13 @@ function templateFromAttachment(a: LiveAttachment): PosedSlot {
         page: a.page ?? '',
         pma: a.pma,
         vertices: [],
-        uvs: Array.from(a.uvs),
-        triangles: Array.from(a.triangles),
+        uvs: [],
+        triangles: [],
         sequence: 0,
       };
 }
+
+interface Template { slot: PosedSlot; uv: number; indices: number }
 
 interface SavedRow {
   template: PosedSlot; offset: number; count: number; tintOffset: number;
@@ -216,9 +155,8 @@ function savedNumbers(source: Float64Array, offset: number, count: number): numb
 
 /** Exact last-drawn values, independent of later direct RigPlayer mutations. */
 export class RetainedRuntimeFrame {
-  private readonly templates = new WeakMap<LiveAttachment, PosedSlot>();
-  private readonly immutable = new WeakSet<LiveAttachment>();
-  private readonly checkedTemplates = new Map<string, PosedSlot>();
+  private readonly templates = new WeakMap<LiveAttachment, Template>();
+  private readonly checkedTemplates = new Map<string, Template>();
   private readonly rows: SavedRow[] = [];
   private vertices = new Float64Array(0);
   private tint = new Float64Array(0);
@@ -231,6 +169,9 @@ export class RetainedRuntimeFrame {
   capture(frame: LiveFrame, seed?: () => PosedFrame): void {
     let snapshot: PosedFrame | null = null;
     const { count, attachments, drawOrder, vertices, tint } = frame;
+    // Validate before touching the last draw, even when capture is called directly.
+    checkFrame(frame, this.owner);
+    for (let i = 0; i < count; i++) checkRetained(frame, attachmentAt(frame, i, this.owner), this.owner);
     // One owned copy per buffer avoids transient views for every drawn row.
     // No borrowed lease reference survives capture, including checked buffers.
     if (this.vertices.length !== vertices.length) this.vertices = new Float64Array(vertices.length);
@@ -239,28 +180,32 @@ export class RetainedRuntimeFrame {
     copyNumbers(this.tint, tint);
     for (let i = 0; i < count; i++) {
       const a = attachments[drawOrder[i]];
-      let template = this.immutable.has(a) ? this.templates.get(a) : undefined;
-      if (!template) {
-        // Production metadata is stable: the WeakMap hit above allocates no
-        // keys. Checked leases wrap metadata anew, so use a bounded slow path.
-        const key = identity(a);
-        template = this.checkedTemplates.get(key);
-        if (!template) {
-          if (seed) {
-            snapshot ??= seed();
-            template = snapshot.order[i];
-            if (!template || template.slot !== a.slot || template.kind !== a.kind || template.page !== a.page) {
-              throw new Error(`${this.owner}: live slot "${a.slot}" needs a matching snapshot metadata seed at draw index ${i}`);
-            }
-          } else {
-            template = templateFromAttachment(a);
+      // Frozen production metadata avoids key construction. Checked leases
+      // wrap metadata anew, so keep a bounded fallback for seed-only fields.
+      let cached = this.templates.get(a);
+      const key = cached ? undefined : identity(a);
+      if (key !== undefined) cached = this.checkedTemplates.get(key);
+      const uv = spanToken(a.uvs);
+      const indices = a.kind === 'mesh' ? spanToken(a.triangles) : -1;
+      // Tokens retain no lease references. Mutable geometry always detaches.
+      if (!cached || !uv || !indices || cached.uv !== uv || cached.indices !== indices) {
+        let slot = cached?.slot;
+        if (!slot && seed) {
+          snapshot ??= seed();
+          slot = snapshot.order[i];
+          if (!slot || slot.slot !== a.slot || slot.kind !== a.kind || slot.page !== a.page) {
+            throw new Error(`${this.owner}: live slot "${a.slot}" needs a matching snapshot metadata seed at draw index ${i}`);
           }
-          // z and sequence come only from a real snapshot, never guessed from a lease.
-          if (this.checkedTemplates.size >= Math.max(64, frame.attachments.length * 2)) this.checkedTemplates.clear();
-          this.checkedTemplates.set(key, template);
         }
-        if (frozenData(a)) { this.immutable.add(a); this.templates.set(a, template); }
+        slot ??= templateFromAttachment(a);
+        const uvs = Array.from(a.uvs);
+        slot = slot.kind === 'mesh' ? { ...slot, uvs, triangles: Array.from(a.triangles) } : { ...slot, uvs };
+        cached = { slot, uv, indices };
+        if (this.checkedTemplates.size >= Math.max(64, attachments.length * 2)) this.checkedTemplates.clear();
+        this.checkedTemplates.set(key ?? identity(a), cached);
       }
+      if (frozenData(a)) this.templates.set(a, cached);
+      const template = cached.slot;
       let row = this.rows[i];
       if (!row) {
         row = { template, offset: a.offset, count: a.count, tintOffset: a.slotIndex * 4 };

@@ -3,7 +3,8 @@ import Phaser from 'phaser';
 import { CanvasRenderer, RigPlayer, type PosedFrame, type PosedSlot, type ModelAssets } from '@rig-c/play';
 import { PhaserRenderer, readMeshScreenVertices } from '../src/index.ts';
 import type { SlotView } from '../src/mesh.ts';
-import { assetsFor, gameFor, composite } from './harness.ts';
+import { assetsFor, gameFor, composite, bounds } from './host.ts';
+export { bounds } from './host.ts';
 import { makePremultipliedTwinImage } from '../../shared/tests/png.ts';
 
 export type Mutant = 'none' | 'reverse-map' | 'ignore-clip' | 'drop-dark' | 'double-pma';
@@ -13,13 +14,6 @@ export async function pose(rig: string, animation: string, time: number) {
   player.play(animation); player.seek(time);
   const frame = player.posedFrame(); player.dispose();
   return { assets, frame };
-}
-export function bounds(frame: PosedFrame) {
-  const coords = frame.order.flatMap((slot) => slot.kind === 'region' ? slot.corners : slot.vertices);
-  const xs = coords.filter((_, i) => i % 2 === 0), ys = coords.filter((_, i) => i % 2 === 1);
-  const left = Math.floor(Math.min(...xs)) - 16, top = Math.ceil(Math.max(...ys)) + 16;
-  const bottom = Math.floor(Math.min(...ys)) - 16;
-  return { left, top, bottom, width: Math.ceil(Math.max(...xs)) + 16 - left, height: top - bottom };
 }
 export function slotViews(root: Phaser.GameObjects.Container): SlotView[] {
   return root.list.filter((view) => view instanceof Phaser.GameObjects.Mesh2D) as SlotView[];
