@@ -106,6 +106,7 @@ export class PhaserRenderer {
     this.native = native;
     this.submitter = new FrameSubmitter(native);
     this.blendModes = blendModesFor(native);
+    this.retainedRuntimeFrame.liveFrameChecks = false;
   }
 
   private pageTextureFor(slot: PosedSlot | DrawSlot): string {

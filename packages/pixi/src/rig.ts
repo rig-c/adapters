@@ -55,6 +55,7 @@ export class PixiRig extends Container {
     this.assets = assets;
     this.renderer = new PixiRenderer(this, assets);
     this.renderer.liveFrameChecks = options.liveFrameChecks ?? false;
+    this.retainedRuntimeFrame.liveFrameChecks = this.renderer.liveFrameChecks;
     if (options.renderGroup === true) {
       this.renderer.useRenderGroup = true;
     }
@@ -182,6 +183,7 @@ export class PixiRig extends Container {
       return;
     }
     renderRigFrame(this, frame);
+    this.retainedRuntimeFrame.liveFrameChecks = this.renderer.liveFrameChecks;
     this.retainedRuntimeFrame.capture(frame, this.snapshotSeed);
     this.lastDrawnFrame = null;
   }

@@ -3,6 +3,8 @@ import type { LiveNumbers } from '@rig-c/play';
 import { numberSource, numberOffset, numberCount, type DrawNumbers, type DrawSlot, type DrawMesh, type DrawRegion } from './live.ts';
 import type { PixiColorMatrix, ValidatedClip } from './validation.ts';
 
+type GeometryBuffer = ReturnType<MeshGeometry['getBuffer']>;
+
 interface GeometryState {
   meshBatchMode: 'auto' | 'batch';
   alwaysReuploadGeometry: boolean;
@@ -11,6 +13,11 @@ interface GeometryState {
   uvUploadCount: number;
   triangleUploadCount: number;
   geometryUploadCount: number;
+}
+
+export interface SlotCounter {
+  generation: number;
+  count: number;
 }
 
 interface PreparedSlotCommon {
@@ -26,11 +33,17 @@ export interface PreparedSlotItem extends PreparedSlotCommon {
   kind: 'region' | 'mesh';
   slot: DrawSlot;
   texture: Texture;
+  cachedSlotName: string;
+  cachedCounter: SlotCounter | null;
+  cachedOccurrence: number;
+  regionEntry: RegionSlotEntry | undefined;
+  meshEntry: MeshSlotEntry | undefined;
 }
 
 export interface MeshSlotEntry {
   mesh: Mesh<MeshGeometry>;
   geometry: MeshGeometry;
+  positionBuffer: GeometryBuffer;
   positions: Float32Array;
   verticesRef: DrawNumbers | null;
   uvsRef: LiveNumbers | null;
@@ -39,11 +52,13 @@ export interface MeshSlotEntry {
   pma: boolean | null;
   texture: Texture | null;
   darkFilter: ColorMatrixFilter | null;
+  darkApplied: boolean;
 }
 
 export interface RegionSlotEntry {
   sprite: Sprite;
   darkFilter: ColorMatrixFilter | null;
+  darkApplied: boolean;
   uvsRef: LiveNumbers | null;
   page: string | null;
   pma: boolean | null;
@@ -54,6 +69,10 @@ export interface RegionSlotEntry {
   c3: number;
   c4: number;
   c5: number;
+  abX: number;
+  abY: number;
+  cdX: number;
+  cdY: number;
 }
 
 export function destroySlotViews(
@@ -85,25 +104,35 @@ export function updateRegionView(
   slot: DrawRegion,
 ): Sprite {
   const { poolKey } = item;
-  let entry = regions.get(poolKey);
+  let entry = item.regionEntry;
   if (!entry) {
-    const sprite = new Sprite(Texture.EMPTY);
-    sprite.roundPixels = false;
-    entry = {
-      sprite,
-      darkFilter: null,
-      uvsRef: null,
-      page: null,
-      pma: null,
-      texture: null,
-      c0: NaN,
-      c1: NaN,
-      c2: NaN,
-      c3: NaN,
-      c4: NaN,
-      c5: NaN,
-    };
-    regions.set(poolKey, entry);
+    entry = regions.get(poolKey);
+    if (!entry) {
+      const sprite = new Sprite(Texture.EMPTY);
+      sprite.roundPixels = false;
+      sprite.rotation = 0;
+      entry = {
+        sprite,
+        darkFilter: null,
+        darkApplied: false,
+        uvsRef: null,
+        page: null,
+        pma: null,
+        texture: null,
+        c0: NaN,
+        c1: NaN,
+        c2: NaN,
+        c3: NaN,
+        c4: NaN,
+        c5: NaN,
+        abX: NaN,
+        abY: NaN,
+        cdX: NaN,
+        cdY: NaN,
+      };
+      regions.set(poolKey, entry);
+    }
+    item.regionEntry = entry;
   }
   const { sprite } = entry;
   if (sprite.label !== slot.slot) {
@@ -147,22 +176,38 @@ export function updateRegionView(
     entry.c3 = c3;
     entry.c4 = c4;
     entry.c5 = c5;
-    const w = item.texture.orig.width;
-    const h = item.texture.orig.height;
     const sblX = c0;
     const sblY = -c1;
     const sulX = c2;
     const sulY = -c3;
     const surX = c4;
     const surY = -c5;
-    const a = (surX - sulX) / w;
-    const b = (surY - sulY) / w;
-    const c = (sblX - sulX) / h;
-    const d = (sblY - sulY) / h;
     sprite.position.set(sulX, sulY);
-    sprite.rotation = 0;
-    sprite.skew.set(Math.atan2(c, d), Math.atan2(b, a));
-    sprite.scale.set(Math.sqrt(a * a + b * b), Math.sqrt(c * c + d * d));
+    const abX = surX - sulX;
+    const abY = surY - sulY;
+    const cdX = sblX - sulX;
+    const cdY = sblY - sulY;
+    if (
+      textureChanged ||
+      entry.abX !== abX ||
+      entry.abY !== abY ||
+      entry.cdX !== cdX ||
+      entry.cdY !== cdY
+    ) {
+      entry.abX = abX;
+      entry.abY = abY;
+      entry.cdX = cdX;
+      entry.cdY = cdY;
+      const w = item.texture.orig.width;
+      const h = item.texture.orig.height;
+      const a = abX / w;
+      const b = abY / w;
+      const c = cdX / h;
+      const d = cdY / h;
+      if (sprite.rotation !== 0) sprite.rotation = 0;
+      sprite.skew.set(Math.atan2(c, d), Math.atan2(b, a));
+      sprite.scale.set(Math.sqrt(a * a + b * b), Math.sqrt(c * c + d * d));
+    }
   }
 
   return sprite;
@@ -181,7 +226,11 @@ export function updateMeshView(
   const points = numberSource(verts);
   const offset = numberOffset(verts);
   const count = numberCount(verts);
-  let entry = meshes.get(poolKey);
+  let entry = item.meshEntry;
+  if (!entry) {
+    entry = meshes.get(poolKey);
+    if (entry) item.meshEntry = entry;
+  }
 
   if (!entry) {
     const positions = new Float32Array(count);
@@ -215,6 +264,7 @@ export function updateMeshView(
     entry = {
       mesh,
       geometry,
+      positionBuffer: geometry.getBuffer('aPosition'),
       positions,
       verticesRef: verts,
       uvsRef: slot.uvs,
@@ -223,8 +273,10 @@ export function updateMeshView(
       pma: slot.pma,
       texture: item.texture,
       darkFilter: null,
+      darkApplied: false,
     };
     meshes.set(poolKey, entry);
+    item.meshEntry = entry;
   } else {
     // LiveFrame has a frame generation, not per-span dirtiness. A new pose
     // conservatively uploads each mesh; a repeated unchanged lease skips it.
@@ -236,6 +288,7 @@ export function updateMeshView(
       }
       entry.positions = positions;
       entry.geometry.positions = positions;
+      entry.positionBuffer = entry.geometry.getBuffer('aPosition');
       entry.verticesRef = verts;
       state.positionUploadCount++;
     } else if (liveInput) {
@@ -243,8 +296,12 @@ export function updateMeshView(
         const positions = entry.positions;
         // Typed assignment converts Float64 to Float32 without a transient
         // subarray view; checked leases keep the same indexed read boundary.
-        for (let i = 0; i < count; i++) positions[i] = points[offset + i];
-        entry.geometry.getBuffer('aPosition').update();
+        if (points instanceof Float64Array) {
+          for (let i = 0; i < count; i++) positions[i] = points[offset + i];
+        } else {
+          for (let i = 0; i < count; i++) positions[i] = points[offset + i];
+        }
+        entry.positionBuffer.update();
         state.positionUploadCount++;
       }
       entry.verticesRef = verts;
@@ -262,7 +319,7 @@ export function updateMeshView(
       }
       entry.verticesRef = verts;
       if (changed) {
-        entry.geometry.getBuffer('aPosition').update();
+        entry.positionBuffer.update();
         state.positionUploadCount++;
       }
     }
@@ -320,7 +377,7 @@ export function updateMeshView(
 }
 
 function applyColorAndBlend(
-  entry: { darkFilter: ColorMatrixFilter | null },
+  entry: { darkFilter: ColorMatrixFilter | null; darkApplied: boolean },
   view: Sprite | Mesh<MeshGeometry>,
   item: PreparedSlotCommon,
 ): void {
@@ -334,9 +391,13 @@ function applyColorAndBlend(
     if (view.alpha !== 1) view.alpha = 1;
     if (view.blendMode !== 'normal') view.blendMode = 'normal';
     view.filters = [entry.darkFilter];
+    entry.darkApplied = true;
   } else {
-    if (view.filters && view.filters.length > 0) {
-      view.filters = [];
+    if (entry.darkApplied) {
+      if (view.filters && view.filters.length > 0) {
+        view.filters = [];
+      }
+      entry.darkApplied = false;
     }
     if (view.tint !== item.color) view.tint = item.color;
     if (view.alpha !== item.alpha) view.alpha = item.alpha;

@@ -120,3 +120,77 @@ test('frozen metadata does not freeze mutable UV contents', () => {
   saved.capture(frame);
   assert.equal(saved.snapshot().order[0].uvs[1], 0.25);
 });
+
+test('unchecked retention skips dynamic finite scans on certified frames while preserving lazy snapshot equality and structural bounds', () => {
+  const attachment: LiveAttachment = Object.freeze({
+    slot: 'mesh', slotIndex: 0, attachment: 'drawing', skin: 'default', placeholder: 'key',
+    kind: 'mesh', region: null, page: 'page', pma: false, blend: 'Normal', offset: 0, count: 6,
+    uvs: Object.freeze([0, 0, 0, 1, 1, 0]), triangles: Object.freeze([0, 1, 2]), dark: null, clip: null,
+  });
+  const attachments = Object.freeze([attachment]);
+  const drawOrder = new Int32Array([0]);
+  const sentinelV = 0.135792468;
+  const sentinelT = 0.246813579;
+  const vertices = new Float64Array([sentinelV, 0, 0, 1, 1, 0]);
+  const tint = new Float64Array([sentinelT, 1, 1, 1]);
+  const frame: LiveFrame = { generation: 1, count: 1, drawOrder, vertices, tint, attachments };
+  const seed = () => ({
+    order: [{
+      slot: 'mesh', z: 5, blend: 'Normal' as const, tint: [sentinelT, 1, 1, 1] as [number, number, number, number],
+      kind: 'mesh' as const, page: 'page', pma: false, vertices: [sentinelV, 0, 0, 1, 1, 0],
+      uvs: [0, 0, 0, 1, 1, 0], triangles: [0, 1, 2], sequence: 7,
+    }],
+  });
+
+  const unchecked = new RetainedRuntimeFrame('Host');
+  unchecked.liveFrameChecks = false;
+  // First capture certifies the table and seeds the template.
+  unchecked.capture(frame, seed);
+
+  const origIsFinite = Number.isFinite;
+  let dynamicReads = 0;
+  Number.isFinite = (value: unknown): boolean => {
+    if (value === sentinelV || value === sentinelT) dynamicReads++;
+    return origIsFinite(value);
+  };
+  try {
+    unchecked.capture({ ...frame, generation: 2 }, () => { throw new Error('unexpected seed'); });
+    assert.equal(dynamicReads, 0);
+
+    // Planted control: liveFrameChecks=true must scan dynamic values.
+    const checked = new RetainedRuntimeFrame('Host');
+    checked.liveFrameChecks = true;
+    checked.capture({ ...frame, generation: 2 }, seed);
+    assert.ok(dynamicReads > 0);
+  } finally {
+    Number.isFinite = origIsFinite;
+  }
+
+  // Mutate source buffers after capture; lazy snapshot() must still match captured values.
+  vertices[0] = 999;
+  tint[0] = 0;
+  drawOrder[0] = 99;
+  const snapped = unchecked.snapshot();
+  assert.equal(snapped.generation, 2);
+  const slot = snapped.order[0] as PosedMesh;
+  assert.equal(slot.vertices[0], sentinelV);
+  assert.equal(slot.tint[0], sentinelT);
+  assert.equal(slot.z, 5);
+  assert.equal(slot.sequence, 7);
+  assert.equal('dark' in slot, false);
+  assert.equal('clip' in slot, false);
+
+  // Structural bounds stay enforced even when liveFrameChecks is false.
+  assert.throws(
+    () => unchecked.capture({ ...frame, drawOrder: new Int32Array([5]) }),
+    /Host: live drawOrder\[0\]=5/,
+  );
+  assert.throws(
+    () => unchecked.capture({ ...frame, drawOrder: new Int32Array([0]), vertices: new Float64Array(4) }),
+    /Host: live slot "mesh".*span/,
+  );
+  assert.throws(
+    () => unchecked.capture({ ...frame, drawOrder: new Int32Array([0]), tint: new Float64Array(2) }),
+    /Host: live slot "mesh".*tint slotIndex/,
+  );
+});
