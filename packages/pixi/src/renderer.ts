@@ -16,6 +16,7 @@ import {
   Graphics,
   ImageSource,
   Texture,
+  type BLEND_MODES,
 } from 'pixi.js';
 import {
   BLEND_PIXI,
@@ -35,8 +36,16 @@ import {
 } from './page-textures.ts';
 import {
   destroySlotViews, updateRegionView, updateMeshView,
-  type MeshSlotEntry, type PreparedSlotItem, type RegionSlotEntry,
+  type MeshSlotEntry, type PreparedSlotItem, type RegionSlotEntry, type SlotCounter,
 } from './slot-views.ts';
+
+function blendPixiMode(blend: unknown): BLEND_MODES | undefined {
+  if (blend === 'Normal') return 'normal';
+  if (blend === 'Additive') return 'add';
+  if (blend === 'Multiply') return 'multiply';
+  if (blend === 'Screen') return 'screen';
+  return undefined;
+}
 
 interface ValidatedPageInfo {
   pageImage: HTMLImageElement;
@@ -347,6 +356,13 @@ export class PixiRenderer {
     const slotCount = order.length;
     const prepared = this.preparedPool;
     const slotCounts = this.slotCounts;
+    const countsEmpty = slotCounts.size === 0;
+    let lastPageName = '';
+    let lastPageImage: HTMLImageElement | null = null;
+    let lastPw = 0;
+    let lastPh = 0;
+    let lastSourceImage: HTMLImageElement | null = null;
+    let lastSourcePma: boolean | null = null;
 
     for (let i = 0; i < slotCount; i++) {
       const slot = order[i];
@@ -354,20 +370,11 @@ export class PixiRenderer {
         slot && typeof slot === 'object' && typeof slot.slot === 'string' && slot.slot.length > 0
           ? slot.slot
           : '<unnamed>';
-      let counter = slotCounts.get(slotName);
-      if (!counter) {
-        counter = { generation, count: 0 };
-        slotCounts.set(slotName, counter);
-      } else if (counter.generation !== generation) {
-        counter.generation = generation; counter.count = 0;
-      }
-      const occurrence = counter.count++;
-      const poolKey = occurrence === 0 ? slotName : `${slotName}\u0000${occurrence}`;
       let item = prepared[i];
       if (!item) {
         item = {
           kind: 'region',
-          poolKey,
+          poolKey: '',
           slot,
           texture: Texture.EMPTY,
           blendMode: 'normal',
@@ -375,10 +382,57 @@ export class PixiRenderer {
           alpha: 1,
           darkMatrix: null,
           clipPlan: null,
+          cachedSlotName: '',
+          cachedCounter: null,
+          cachedOccurrence: -1,
+          regionEntry: undefined,
+          meshEntry: undefined,
         };
         prepared[i] = item;
       }
-      this.prepareSlot(slot, poolKey, item, indexed);
+      let counter: SlotCounter | undefined =
+        !countsEmpty && item.cachedCounter !== null && item.cachedSlotName === slotName
+          ? item.cachedCounter
+          : undefined;
+      if (!counter) {
+        counter = slotCounts.get(slotName);
+        if (!counter) {
+          counter = { generation, count: 0 };
+          slotCounts.set(slotName, counter);
+        }
+        item.cachedSlotName = slotName;
+        item.cachedCounter = counter;
+      }
+      if (counter.generation !== generation) {
+        counter.generation = generation;
+        counter.count = 0;
+      }
+      const occurrence = counter.count++;
+      let poolKey: string;
+      if (occurrence === 0) {
+        poolKey = slotName;
+      } else if (item.cachedSlotName === slotName && item.cachedOccurrence === occurrence && item.poolKey.length > slotName.length) {
+        poolKey = item.poolKey;
+      } else {
+        poolKey = `${slotName}\u0000${occurrence}`;
+      }
+      if (item.poolKey !== poolKey) {
+        item.poolKey = poolKey;
+        item.cachedOccurrence = occurrence;
+        item.regionEntry = undefined;
+        item.meshEntry = undefined;
+      }
+      const pageState = this.prepareSlot(
+        slot, poolKey, item, indexed,
+        lastPageName, lastPageImage, lastPw, lastPh,
+        lastSourceImage, lastSourcePma,
+      );
+      lastPageName = pageState.pageName;
+      lastPageImage = pageState.pageImage;
+      lastPw = pageState.pw;
+      lastPh = pageState.ph;
+      lastSourceImage = pageState.sourceImage;
+      lastSourcePma = pageState.sourcePma;
     }
 
     // Promote root to a RenderGroup only when explicitly requested or when a
@@ -503,7 +557,35 @@ export class PixiRenderer {
     this.preparedPool.length = 0;
   }
 
-  private prepareSlot(slot: DrawSlot, poolKey: string, out: PreparedSlotItem, indexed: boolean): void {
+  private readonly pageCursor = {
+    pageName: '',
+    pageImage: null as HTMLImageElement | null,
+    pw: 0,
+    ph: 0,
+    sourceImage: null as HTMLImageElement | null,
+    sourcePma: null as boolean | null,
+  };
+
+  private prepareSlot(
+    slot: DrawSlot,
+    poolKey: string,
+    out: PreparedSlotItem,
+    indexed: boolean,
+    lastPageName: string,
+    lastPageImage: HTMLImageElement | null,
+    lastPw: number,
+    lastPh: number,
+    lastSourceImage: HTMLImageElement | null,
+    lastSourcePma: boolean | null,
+  ): typeof this.pageCursor {
+    const cursor = this.pageCursor;
+    cursor.pageName = lastPageName;
+    cursor.pageImage = lastPageImage;
+    cursor.pw = lastPw;
+    cursor.ph = lastPh;
+    cursor.sourceImage = lastSourceImage;
+    cursor.sourcePma = lastSourcePma;
+
     if (!slot || typeof slot !== 'object') {
       throw new Error(
         'PixiRenderer: encountered invalid slot entry in frame.order (expected PosedSlot object)',
@@ -520,7 +602,7 @@ export class PixiRenderer {
       );
     }
 
-    const blendMode = Object.hasOwn(BLEND_PIXI, slot.blend) ? BLEND_PIXI[slot.blend] : undefined;
+    const blendMode = blendPixiMode(slot.blend);
     if (blendMode === undefined) {
       throw new Error(
         `PixiRenderer: slot "${slotName}" on page "${pageName}" has unsupported blend mode "${String(slot.blend)}" (expected Normal, Additive, Multiply, or Screen)`,
@@ -533,26 +615,41 @@ export class PixiRenderer {
       );
     }
 
-    let pageInfo = this.validatedPages.get(slot.page);
-    if (!pageInfo) {
-      const pageImage = this.assets.pageImages.get(slot.page);
-      if (!pageImage) {
-        throw new Error(
-          `PixiRenderer: slot "${slotName}" references page "${pageName}", which is missing from assets.pageImages (expected HTMLImageElement for "${pageName}")`,
-        );
-      }
+    let pageImage: HTMLImageElement;
+    let pw: number;
+    let ph: number;
+    if (lastPageImage !== null && slot.page === lastPageName) {
+      pageImage = lastPageImage;
+      pw = lastPw;
+      ph = lastPh;
+    } else {
+      let pageInfo = this.validatedPages.get(slot.page);
+      if (!pageInfo) {
+        const fetched = this.assets.pageImages.get(slot.page);
+        if (!fetched) {
+          throw new Error(
+            `PixiRenderer: slot "${slotName}" references page "${pageName}", which is missing from assets.pageImages (expected HTMLImageElement for "${pageName}")`,
+          );
+        }
 
-      const pw = pageImage.naturalWidth || pageImage.width;
-      const ph = pageImage.naturalHeight || pageImage.height;
-      if (!Number.isFinite(pw) || !Number.isFinite(ph) || pw <= 0 || ph <= 0) {
-        throw new Error(
-          `PixiRenderer: slot "${slotName}" page "${pageName}" has invalid image dimensions ${String(pw)}x${String(ph)} (expected positive decoded dimensions)`,
-        );
+        const fw = fetched.naturalWidth || fetched.width;
+        const fh = fetched.naturalHeight || fetched.height;
+        if (!Number.isFinite(fw) || !Number.isFinite(fh) || fw <= 0 || fh <= 0) {
+          throw new Error(
+            `PixiRenderer: slot "${slotName}" page "${pageName}" has invalid image dimensions ${String(fw)}x${String(fh)} (expected positive decoded dimensions)`,
+          );
+        }
+        pageInfo = { pageImage: fetched, pw: fw, ph: fh };
+        this.validatedPages.set(slot.page, pageInfo);
       }
-      pageInfo = { pageImage, pw, ph };
-      this.validatedPages.set(slot.page, pageInfo);
+      pageImage = pageInfo.pageImage;
+      pw = pageInfo.pw;
+      ph = pageInfo.ph;
+      cursor.pageName = slot.page;
+      cursor.pageImage = pageImage;
+      cursor.pw = pw;
+      cursor.ph = ph;
     }
-    const { pageImage, pw, ph } = pageInfo;
 
     const checkDynamic = !indexed || this.liveFrameChecks;
     if (checkDynamic) assertFiniteTuple(slot.tint, 4, 'tint', slotName, pageName, indexed);
@@ -584,7 +681,11 @@ export class PixiRenderer {
     if (slot.kind === 'region') {
       if (checkDynamic) assertFiniteTuple(slot.corners, 8, 'corners', slotName, pageName, indexed);
 
-      const regionEntry = this.regionPool.get(poolKey);
+      let regionEntry = out.regionEntry;
+      if (!regionEntry) {
+        regionEntry = this.regionPool.get(poolKey);
+        if (regionEntry) out.regionEntry = regionEntry;
+      }
       let texture: Texture;
       if (
         !this.alwaysReuploadGeometry &&
@@ -595,11 +696,17 @@ export class PixiRenderer {
         regionEntry.texture !== null &&
         !regionEntry.texture.destroyed
       ) {
-        this.textures.sourceFor(pageImage, slot.pma);
+        if (pageImage !== lastSourceImage || slot.pma !== lastSourcePma) {
+          this.textures.sourceFor(pageImage, slot.pma);
+          cursor.sourceImage = pageImage;
+          cursor.sourcePma = slot.pma;
+        }
         texture = regionEntry.texture;
       } else {
         assertFiniteTuple(slot.uvs, 8, 'uvs', slotName, pageName, indexed);
         texture = this.textures.regionTextureFor(pageImage, pw, ph, slot);
+        cursor.sourceImage = pageImage;
+        cursor.sourcePma = slot.pma;
       }
 
       out.kind = 'region';
@@ -611,23 +718,27 @@ export class PixiRenderer {
       out.alpha = alpha;
       out.darkMatrix = darkMatrix;
       out.clipPlan = clipPlan;
-      return;
+      return cursor;
     }
 
     // slot.kind === 'mesh'
     if (checkDynamic) assertFiniteEvenArray(slot.vertices, 6, 'vertices', slotName, pageName, indexed);
-    const meshEntry = this.meshPool.get(poolKey);
+    let meshEntry = out.meshEntry;
+    if (!meshEntry) {
+      meshEntry = this.meshPool.get(poolKey);
+      if (meshEntry) out.meshEntry = meshEntry;
+    }
 
     const sameVertexCount =
       !this.alwaysReuploadGeometry &&
       meshEntry !== undefined &&
       meshEntry.positions.length === numberCount(slot.vertices);
 
-    if (!sameVertexCount || meshEntry.uvsRef !== slot.uvs) {
+    if (!sameVertexCount || !meshEntry || meshEntry.uvsRef !== slot.uvs) {
       assertFiniteTuple(slot.uvs, numberCount(slot.vertices), 'uvs', slotName, pageName, indexed);
     }
 
-    if (!sameVertexCount || meshEntry.trianglesRef !== slot.triangles) {
+    if (!sameVertexCount || !meshEntry || meshEntry.trianglesRef !== slot.triangles) {
       if (
         (!indexed && !Array.isArray(slot.triangles)) ||
         slot.triangles.length < 3 ||
@@ -662,10 +773,16 @@ export class PixiRenderer {
       meshEntry.texture !== null &&
       !meshEntry.texture.destroyed
     ) {
-      this.textures.sourceFor(pageImage, slot.pma);
+      if (pageImage !== lastSourceImage || slot.pma !== lastSourcePma) {
+        this.textures.sourceFor(pageImage, slot.pma);
+        cursor.sourceImage = pageImage;
+        cursor.sourcePma = slot.pma;
+      }
       texture = meshEntry.texture;
     } else {
       texture = this.textures.pageTextureFor(pageImage, slot.page, slot.pma);
+      cursor.sourceImage = pageImage;
+      cursor.sourcePma = slot.pma;
     }
 
     out.kind = 'mesh';
@@ -677,5 +794,6 @@ export class PixiRenderer {
     out.alpha = alpha;
     out.darkMatrix = darkMatrix;
     out.clipPlan = clipPlan;
+    return cursor;
   }
 }

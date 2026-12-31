@@ -27,6 +27,7 @@ export class ThreeRenderer {
   private hasRetained = false;
   constructor(readonly root: Group, readonly assets: ModelAssets, readonly host: WebGLRenderer) {
     if (!root?.isGroup || !assets || !(assets.pageImages instanceof Map) || !isWebGLHost(host)) throw new Error('ThreeRenderer: expected Group, ModelAssets.pageImages Map and WebGLRenderer');
+    this.retainedRuntimeFrame.liveFrameChecks = false;
   }
   get drawnFrame(): PosedFrame | null {
     if (this.accepted) return this.accepted;
