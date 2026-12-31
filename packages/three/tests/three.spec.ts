@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { existsSync, mkdtempSync, readdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { BAD_RATIO_LIMIT, CHANNEL_TOLERANCE, CONTENT_MISMATCH_LIMIT, diffBase64InPage } from '@rig-c/adapters-shared/parity';
@@ -112,14 +113,41 @@ test('a ThreeRig ingress drop-slot mutant changes the last draw while the player
 });
 
 test('fresh development server resolves Three source with no dist artifacts', async ({ page }) => {
-  const { spawn } = await import('node:child_process'), { createServer } = await import('node:net');
-  const probe = createServer(); await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve)); const address = probe.address(); if (!address || typeof address === 'string') throw new Error('DEV_PORT: expected assigned TCP port'); const port = address.port; await new Promise<void>((resolve) => probe.close(() => resolve()));
-  const server = spawn('bunx', ['--no-install', 'vite', '--host', '127.0.0.1', '--port', String(port), '--strictPort'], { cwd: process.cwd(), stdio: 'ignore' });
+  const { createServer } = await import('vite');
+  const { default: configure } = await import('../../../vite.config.ts');
+  expect(process.cwd()).toBe(join(import.meta.dirname, '../../..'));
+  const { resolve, server } = configure({ command: 'serve', mode: 'development' });
+  const cacheDir = mkdtempSync(join(tmpdir(), 'three-dev-'));
   try {
-    let ready = false;
-    for (let i = 0; i < 100; i++) { if (server.exitCode !== null) throw new Error(`DEV_SERVER: exited ${server.exitCode}`); try { ready = (await fetch(`http://127.0.0.1:${port}/three-demo.html`)).ok; } catch { /* Server has not bound yet. */ } if (ready) break; await new Promise((resolve) => setTimeout(resolve, 100)); }
-    expect(ready).toBe(true); const source = await (await fetch(`http://127.0.0.1:${port}/src/three-demo.ts`)).text(); expect(source).toContain('/packages/three/src/index.ts');
-    await page.goto(`http://127.0.0.1:${port}/three-demo.html?rig=walk&time=0.5&timescale=0`); await page.waitForFunction(() => window.threeDemoState?.ready || window.threeDemoState?.error); const state = await page.evaluate(() => window.threeDemoState); expect(state.error).toBe(''); expect(state.times).toEqual([0.5]);
-    console.log('[three:dev] fresh Vite resolves source entry and plays native ThreeRig at fixed time');
-  } finally { server.kill('SIGTERM'); await new Promise<void>((resolve) => { if (server.exitCode !== null) resolve(); else server.once('exit', () => resolve()); }); }
+    // Reuse the demo aliases without the closeBundle hook that rewrites
+    // preview's look rig while another browser may be reading it.
+    const dev = await createServer({
+      configFile: false,
+      resolve,
+      cacheDir,
+      server: { ...server, host: '127.0.0.1', watch: null, hmr: false },
+    });
+    try {
+      expect(dev.config.cacheDir).toBe(cacheDir.replaceAll('\\', '/'));
+      expect(dev.config.plugins.map(plugin => plugin.name)).not.toContain('copy-examples-look-rig');
+      await dev.listen();
+      const url = dev.resolvedUrls?.local[0];
+      if (!url) throw new Error('DEV_SERVER: expected a listening local URL');
+      const source = await fetch(new URL('/src/three-demo.ts', url));
+      expect(source.ok).toBe(true);
+      expect(await source.text()).toContain('/packages/three/src/index.ts');
+      await page.goto(new URL('/three-demo.html?rig=walk&time=0.5&timescale=0', url).href);
+      await page.waitForFunction(() => window.threeDemoState?.ready || window.threeDemoState?.error);
+      const state = await page.evaluate(() => window.threeDemoState);
+      expect(state.error).toBe('');
+      expect(state.times).toEqual([0.5]);
+    } finally {
+      await dev.close();
+      expect(dev.httpServer?.listening).toBe(false);
+    }
+  } finally {
+    rmSync(cacheDir, { recursive: true, force: true });
+    expect(existsSync(cacheDir)).toBe(false);
+  }
+  console.log('[three:dev] fresh Vite resolves source entry and plays native ThreeRig at fixed time; server closed and cache removed');
 });
