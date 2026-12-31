@@ -1,29 +1,12 @@
 import { getPhaserLivePageTextureCount, getPhaserPageRefCount } from '../src/index.ts';
 import * as liveHarness from './live-harness.ts';
 import * as meshHarness from './full-harness.ts';
-import { CanvasRenderer, loadModel, RigPlayer, type ModelAssets, type PosedFrame, type PosedRegion } from '@rig-c/play';
-import { fixtureModelUrl } from '@rig-c/adapters-shared/fixtures';
+import { CanvasRenderer, RigPlayer, type ModelAssets, type PosedFrame, type PosedRegion } from '@rig-c/play';
 import Phaser from 'phaser';
 import { BLEND_PHASER, PhaserRenderer, type PhaserRegionView, readRegionScreenCorners, tintToPhaser } from '../src/index.ts';
+import { assetsFor, gameFor, composite } from './host.ts';
 
-const assetsCache = new Map<string, Promise<ModelAssets>>();
-export function assetsFor(rig: string): Promise<ModelAssets> {
-  let promise = assetsCache.get(rig);
-  if (!promise) { promise = loadModel({ modelUrl: fixtureModelUrl(rig) }); assetsCache.set(rig, promise); }
-  return promise;
-}
-
-let gamePromise: Promise<{ game: Phaser.Game; scene: Phaser.Scene }> | undefined;
-export function gameFor(): Promise<{ game: Phaser.Game; scene: Phaser.Scene }> {
-  return gamePromise ??= new Promise((resolve) => {
-    const game = new Phaser.Game({
-      type: Phaser.WEBGL, width: 800, height: 600, transparent: true,
-      audio: { noAudio: true }, banner: false,
-      render: { antialias: false, antialiasGL: false, roundPixels: false, preserveDrawingBuffer: true },
-      scene: { create(this: Phaser.Scene) { queueMicrotask(() => { game.loop.stop(); resolve({ game, scene: this }); }); } },
-    });
-  });
-}
+export { assetsFor, gameFor, composite } from './host.ts';
 
 async function regionFrame(rig: string, time: number): Promise<{ assets: ModelAssets; frame: PosedFrame; omitted: string[] }> {
   const assets = await assetsFor(rig);
@@ -108,12 +91,6 @@ async function geometryProbe(rig: string, time: number, mutant: 'none' | 'shift-
   } finally { renderer.dispose(); root.destroy(); }
 }
 
-export function composite(canvas: HTMLCanvasElement): string {
-  const target = document.createElement('canvas'); target.width = canvas.width; target.height = canvas.height;
-  const ctx = target.getContext('2d'); if (!ctx) throw new Error('HARNESS_CONTEXT: 2d context absent');
-  ctx.fillStyle = '#14161a'; ctx.fillRect(0, 0, target.width, target.height); ctx.drawImage(canvas, 0, 0);
-  return target.toDataURL().split(',')[1];
-}
 
 export type PictureMutant = 'none' | 'drop-slot' | 'swap-order' | 'drop-tint' | 'wrong-blend' | 'flip-uv';
 async function pictureProbe(rig: string, time: number, mutant: PictureMutant = 'none') {

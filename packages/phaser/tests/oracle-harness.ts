@@ -1,8 +1,7 @@
 import { RigPlayer } from '@rig-c/play';
 import Phaser from 'phaser';
 import { OfficialOracle, MeshAttachment, RegionAttachment } from '../../../tests/oracle/bridge.ts';
-import { assetsFor, gameFor, composite } from './harness.ts';
-import { bounds } from './full-harness.ts';
+import { bounds, assetsFor, gameFor, composite } from './host.ts';
 import { PhaserRenderer } from '../src/index.ts';
 
 let oracle: OfficialOracle | undefined;
