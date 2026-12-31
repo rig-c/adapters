@@ -1,68 +1,10 @@
-import { loadModel, type ModelAssets } from '@rig-c/play';
-import { readModel, type CompiledDocument } from 'rig-c/core';
-import { createLookHost, type LookHostName } from './hosts.ts';
-import type { LookRig } from './look.ts';
-import {
-  LookController,
-  pointerToNormalized,
-  type LookDials,
-  type LookStepSnapshot,
-} from './look.ts';
+import { createLookHost } from './hosts.ts';
+import { pointerToNormalized, type LookController, type LookDials, type LookStepSnapshot } from './look.ts';
+import type { FrameTimingReport, LookDemoApi, PoseInspection, ThreeAdapterVerificationReport } from './demo-api.ts';
+import { inspectPose, verifyThreeAdapters } from './inspection.ts';
+import { RigSession } from './rig-session.ts';
 
-export interface FrameTimingReport {
-  readonly samplesMs: number[];
-  readonly p50Ms: number;
-  readonly p95Ms: number;
-  readonly meanMs: number;
-}
-
-export interface PoseInspection {
-  readonly bones: Record<string, { x: number; y: number; rotationX: number }>;
-  readonly slotBounds: Record<string, { minX: number; minY: number; maxX: number; maxY: number }>;
-}
-
-export interface ThreeAdapterVerificationReport {
-  readonly cornersChecked: number;
-  readonly maxBoneDiff: number;
-  readonly pixiOrderCount: number;
-  readonly phaserOrderCount: number;
-  readonly threeOrderCount: number;
-  readonly cameraFixed: boolean;
-}
-
-export interface LookDemoApi {
-  readonly ready: boolean;
-  readonly host: LookHostName;
-  dispose(): void;
-  readonly modelUrl: string;
-  readonly canvasWidth: number;
-  readonly canvasHeight: number;
-  readonly isStaticFallback: boolean;
-  readonly missingAxis: string | null;
-  readonly dials: LookDials | null;
-  readonly snapshot: LookStepSnapshot;
-  setPointerNormalized(fx: number, fy: number): void;
-  setPointerClient(clientX: number, clientY: number): void;
-  clearPointer(): void;
-  step(dt?: number): LookStepSnapshot;
-  stepFrames(count: number, dt?: number): LookStepSnapshot;
-  measureFrameTimesMs(frames?: number): Promise<FrameTimingReport>;
-  loadRig(modelUrl: string): Promise<{
-    isStaticFallback: boolean;
-    missingAxis: string | null;
-    dials: LookDials | null;
-  }>;
-  countNonEmptyPixels(): number;
-  inspectPose(boneNames?: readonly string[]): PoseInspection;
-  verifyThreeAdapters(): Promise<ThreeAdapterVerificationReport>;
-}
-
-declare global {
-  interface Window {
-    __lookDemo?: LookDemoApi;
-    __lookDemoError?: string;
-  }
-}
+export type { FrameTimingReport, LookDemoApi, PoseInspection, ThreeAdapterVerificationReport } from './demo-api.ts';
 
 const STAGE_WIDTH = 1920;
 const STAGE_HEIGHT = 1080;
@@ -100,71 +42,53 @@ async function bootLookDemo(): Promise<void> {
   if (hostName !== 'pixi' && hostName !== 'phaser' && hostName !== 'three') throw new Error(`LookDemo: unknown host "${hostName}"`);
   stageHost.innerHTML = '';
   const host = await createLookHost(hostName, stageHost, STAGE_WIDTH, STAGE_HEIGHT);
-  let currentAssets: ModelAssets | null = null;
-  let currentDocument: CompiledDocument | null = null;
-  let currentRig: LookRig | null = null;
-  let controller: LookController | null = null;
+  const session = new RigSession(host);
   let currentModelUrl = initialModelUrl;
-  let lastFrameMs = 0;
-
-  async function mountRig(modelUrl: string): Promise<LookController> {
+  const mountRig = async (modelUrl: string): Promise<LookController> => {
     document.body.dataset.lookReady = 'false';
-    if (currentRig) {
-      host.unmount(currentRig);
-      currentAssets?.dispose();
-      currentAssets = null;
-      currentRig = null;
+    try {
+      const controller = await session.load(modelUrl);
+      if (session.current?.controller !== controller) throw new Error(`LookDemo: superseded load of ${modelUrl}`);
+      currentModelUrl = modelUrl;
+      updateHud(hud, controller, 0);
+      return controller;
+    } finally {
+      document.body.dataset.lookReady = String(session.ready);
     }
-    const response = await fetch(modelUrl);
-    if (!response.ok) throw new Error(`LookDemo: model fetch ${modelUrl} failed (${response.status})`);
-    const text = await response.text();
-    const doc = readModel(text, modelUrl);
-    // Give both public readers the exact same response bytes.
-    const assets = await loadModel({
-      modelUrl, regions: 'none',
-      fetch: (input, init) => input === modelUrl
-        ? Promise.resolve(new Response(text, { headers: { 'Content-Type': 'application/json' } }))
-        : fetch(input, init),
-    });
-    const rig = host.mount(assets);
-    const ctrl = new LookController(rig, assets, doc);
-    host.render();
+  };
 
-    currentAssets = assets;
-    currentDocument = doc;
-    currentRig = rig;
-    controller = ctrl;
-    currentModelUrl = modelUrl;
-    updateHud(hud, ctrl, 0);
-    document.body.dataset.lookReady = 'true';
-    return ctrl;
+  try {
+    await mountRig(initialModelUrl);
+  } catch (error) {
+    session.dispose();
+    host.destroy();
+    host.canvas.remove();
+    throw error;
   }
 
-  await mountRig(initialModelUrl);
-
   const stepOnce = (dt = 1 / 60): LookStepSnapshot => {
+    const controller = session.current?.controller;
     if (!controller) {
       throw new Error('LookDemo: controller not initialized');
     }
     const t0 = performance.now();
     const snap = controller.step(dt);
     host.render();
-    lastFrameMs = performance.now() - t0;
+    const lastFrameMs = performance.now() - t0;
     updateHud(hud, controller, lastFrameMs);
     return snap;
   };
 
-  host.canvas.addEventListener('pointermove', (ev: PointerEvent) => {
+  const onPointerMove = (ev: PointerEvent): void => {
+    const controller = session.current?.controller;
     if (!controller) return;
     const rect = host.canvas.getBoundingClientRect();
     const { fx, fy } = pointerToNormalized(ev.clientX, ev.clientY, rect);
     controller.setPointer(fx, fy);
-  });
-
-  host.canvas.addEventListener('pointerleave', () => {
-    if (!controller) return;
-    controller.clearPointer();
-  });
+  };
+  const onPointerLeave = (): void => session.current?.controller.clearPointer();
+  host.canvas.addEventListener('pointermove', onPointerMove);
+  host.canvas.addEventListener('pointerleave', onPointerLeave);
 
   let rafId = 0;
   let lastRafTime = performance.now();
@@ -186,12 +110,9 @@ async function bootLookDemo(): Promise<void> {
     window.removeEventListener('pagehide', onPageHide);
     cancelAnimationFrame(rafId);
     rafId = 0;
-    if (currentRig) host.unmount(currentRig);
-    currentRig = null;
-    controller = null;
-    currentAssets?.dispose();
-    currentAssets = null;
-    currentDocument = null;
+    host.canvas.removeEventListener('pointermove', onPointerMove);
+    host.canvas.removeEventListener('pointerleave', onPointerLeave);
+    session.dispose();
     host.destroy();
     host.canvas.remove();
     document.body.dataset.lookReady = 'false';
@@ -216,34 +137,37 @@ async function bootLookDemo(): Promise<void> {
       return host.canvas.height;
     },
     get isStaticFallback(): boolean {
-      return controller?.isStaticFallback ?? false;
+      return session.current?.controller.isStaticFallback ?? false;
     },
     get missingAxis(): string | null {
+      const controller = session.current?.controller;
       if (!controller || controller.dialResult.ok) return null;
       return controller.dialResult.missingAxis;
     },
     get dials(): LookDials | null {
-      return controller?.dials ?? null;
+      return session.current?.controller.dials ?? null;
     },
     get snapshot(): LookStepSnapshot {
-      return controller!.snapshot;
+      return session.current!.controller.snapshot;
     },
     setPointerNormalized(fx: number, fy: number): void {
-      controller?.setPointer(fx, fy);
+      session.current?.controller.setPointer(fx, fy);
     },
     setPointerClient(clientX: number, clientY: number): void {
+      const controller = session.current?.controller;
       if (!controller) return;
       const rect = host.canvas.getBoundingClientRect();
       const { fx, fy } = pointerToNormalized(clientX, clientY, rect);
       controller.setPointer(fx, fy);
     },
     clearPointer(): void {
-      controller?.clearPointer();
+      session.current?.controller.clearPointer();
     },
     step(dt = 1 / 60): LookStepSnapshot {
       return stepOnce(dt);
     },
     stepFrames(count: number, dt = 1 / 60): LookStepSnapshot {
+      const controller = session.current?.controller;
       if (!controller) {
         throw new Error('LookDemo: controller not initialized');
       }
@@ -264,9 +188,9 @@ async function bootLookDemo(): Promise<void> {
       const samplesMs: number[] = [];
       for (let i = 0; i < frames; i++) {
         const angle = (i / frames) * Math.PI * 2;
-        controller?.setPointer(Math.cos(angle) * 0.85, Math.sin(angle) * 0.85);
+        session.current?.controller.setPointer(Math.cos(angle) * 0.85, Math.sin(angle) * 0.85);
         const t0 = performance.now();
-        controller?.step(1 / 60);
+        session.current?.controller.step(1 / 60);
         host.render();
         const elapsed = performance.now() - t0;
         samplesMs.push(elapsed);
@@ -292,101 +216,15 @@ async function bootLookDemo(): Promise<void> {
     countNonEmptyPixels(): number {
       return host.countNonEmptyPixels();
     },
-    inspectPose(
-      boneNames = [
-        'head',
-        'head_ctl',
-        'neck',
-        'chest_ctl',
-        'eye_r',
-        'eye_l',
-        'iris_r',
-        'iris_l',
-        'brow_r',
-        'brow_l',
-        'nose',
-        'mouth',
-        'ear_r',
-        'ear_l',
-      ],
-    ): PoseInspection {
-      if (!currentRig) {
-        return { bones: {}, slotBounds: {} };
-      }
-      const bones: Record<string, { x: number; y: number; rotationX: number }> = {};
-      for (const name of boneNames) {
-        try {
-          const b = currentRig.bone(name);
-          bones[name] = { x: b.x, y: b.y, rotationX: b.rotationX };
-        } catch {
-          // Ignore bones absent on alternate rigs.
-        }
-      }
-      const slotBounds: Record<string, { minX: number; minY: number; maxX: number; maxY: number }> =
-        {};
-      const frame = currentRig.posedFrame();
-      for (const slot of frame.order) {
-        const pts = slot.kind === 'region' ? slot.corners : slot.vertices;
-        let minX = Infinity;
-        let minY = Infinity;
-        let maxX = -Infinity;
-        let maxY = -Infinity;
-        for (let i = 0; i < pts.length; i += 2) {
-          const px = pts[i]!;
-          const py = pts[i + 1]!;
-          if (px < minX) minX = px;
-          if (px > maxX) maxX = px;
-          if (py < minY) minY = py;
-          if (py > maxY) maxY = py;
-        }
-        if (Number.isFinite(minX)) {
-          slotBounds[slot.slot] = { minX, minY, maxX, maxY };
-        }
-      }
-      return { bones, slotBounds };
+    inspectPose(boneNames): PoseInspection {
+      return inspectPose(session.current?.rig ?? null, boneNames);
     },
     async verifyThreeAdapters(): Promise<ThreeAdapterVerificationReport> {
-      if (!currentAssets || !currentDocument || !currentRig || !controller || !controller.dialResult.ok) {
+      const current = session.current;
+      if (!current?.controller.dialResult.ok) {
         throw new Error('LookDemo: rig not ready for adapter verification');
       }
-      const initialPlacement = host.placement();
-      const probeParent = document.createElement('div');
-      probeParent.style.cssText = 'position:fixed;left:-9999px;top:-9999px;';
-      document.body.appendChild(probeParent);
-      const probes: Array<{ host: Awaited<ReturnType<typeof createLookHost>>; rig: LookRig; controller: LookController }> = [];
-      const corners: Array<readonly [number, number]> = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
-      let maxBoneDiff = 0;
-      const counts: Record<LookHostName, number> = { pixi: 0, phaser: 0, three: 0 };
-      try {
-        for (const name of ['pixi', 'phaser', 'three'] as const) {
-          const probeHost = await createLookHost(name, probeParent, 256, 256);
-          const rig = probeHost.mount(currentAssets);
-          probes.push({ host: probeHost, rig, controller: new LookController(rig, currentAssets, currentDocument) });
-        }
-        for (const [fx, fy] of corners) {
-          for (const probe of probes) {
-            probe.controller.setPointer(fx, fy);
-            for (let i = 0; i < 18; i++) probe.controller.step(1 / 60);
-            probe.host.render();
-            counts[probe.host.name] = probe.rig.drawnFrame().order.length;
-          }
-          for (const name of ['head', 'nose', 'eye_r', 'eye_l', 'iris_r', 'iris_l', 'mouth']) {
-            const reference = probes[0].rig.bone(name);
-            for (const probe of probes.slice(1)) {
-              const bone = probe.rig.bone(name);
-              maxBoneDiff = Math.max(maxBoneDiff, Math.abs(reference.x - bone.x), Math.abs(reference.y - bone.y));
-            }
-          }
-        }
-      } finally {
-        for (const probe of probes) { probe.host.unmount(probe.rig); probe.host.destroy(); }
-        probeParent.remove();
-      }
-      return {
-        cornersChecked: corners.length, maxBoneDiff,
-        pixiOrderCount: counts.pixi, phaserOrderCount: counts.phaser, threeOrderCount: counts.three,
-        cameraFixed: JSON.stringify(initialPlacement) === JSON.stringify(host.placement()),
-      };
+      return verifyThreeAdapters(host, current.assets, current.doc);
     },
   };
 
