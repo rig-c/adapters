@@ -4,71 +4,19 @@ import * as Pixi from 'pixi.js';
 import {
   LiveDrawViews, numberCount, numberOffset, numberSource, type DrawSlot,
 } from './live.ts';
+import { pixiVersion, version } from './direct-routing.ts';
+import {
+  DirectDraw, directPipeCount, directPipeFor, type Blends, type DirectView, type PageTexture,
+} from './direct-pipe.ts';
 
-const version = '8.22.0';
-const pixiVersion = String(Pixi.VERSION);
+export { assertDirectRenderer, canDrawDirect, isDirectViewEnabled, setDirectViewEnabled } from './direct-routing.ts';
+
 const pipeId = 'rigDirect';
-const enabledRigs = new WeakMap<Pixi.Container, WeakRef<Pixi.WebGLRenderer> | null>();
 let views = 0;
-let pipes = 0;
-
-/** Internal experiment switch. The next rig draw applies the change. */
-export function setDirectViewEnabled(
-  rig: Pixi.Container,
-  enabled: boolean,
-  host?: Pixi.Renderer,
-  hostVersion = pixiVersion,
-): void {
-  if (!enabled) {
-    enabledRigs.delete(rig);
-    return;
-  }
-  // A Pixi container has no renderer until its host submits it. The internal
-  // opt-in can identify that host before the first synchronous rig draw.
-  enabledRigs.set(rig, host?.type === Pixi.RendererType.WEBGL &&
-    hostVersion === version && pixiVersion === version
-    ? new WeakRef(host as Pixi.WebGLRenderer) : null);
-}
-
-export function isDirectViewEnabled(rig: Pixi.Container): boolean {
-  return enabledRigs.has(rig);
-}
-
-export function canDrawDirect(rig: Pixi.Container, frame: LiveFrame | PosedFrame): boolean {
-  const host = enabledRigs.get(rig)?.deref();
-  if (!host?.gl || host.gl.isContextLost()) return false;
-  if ('order' in frame) {
-    return Array.isArray(frame.order) && !frame.order.some(slot => slot?.clip != null || slot?.dark != null);
-  }
-  const { count, drawOrder, attachments } = frame;
-  if (!Number.isInteger(count) || count < 0 || count > drawOrder.length) return false;
-  for (let i = 0; i < count; i++) {
-    const attachment = attachments[drawOrder[i]];
-    if (attachment?.clip != null || attachment?.dark != null) return false;
-  }
-  return true;
-}
 
 export function directViewCounts(): { views: number; pipes: number } {
-  return { views, pipes };
+  return { views, pipes: directPipeCount() };
 }
-
-export function assertDirectRenderer(type: Pixi.RendererType, actualVersion: string): void {
-  if (actualVersion !== version) {
-    throw new Error(`PIXI_DIRECT_VERSION: found PixiJS ${actualVersion}; expected ${version}`);
-  }
-  if (type !== Pixi.RendererType.WEBGL) {
-    throw new Error(`PIXI_DIRECT_BACKEND: found ${Pixi.RendererType[type] ?? type}; expected WEBGL`);
-  }
-}
-
-type PageTexture = (slot: DrawSlot, ordinal: number) => Pixi.Texture;
-interface DirectView extends Pixi.ViewContainer<Pixi.GPUData> {
-  readonly draws: DirectDraw[];
-  layout: number;
-  fill(frame: LiveFrame | PosedFrame, textureFor: PageTexture, blends: Blends, liveChecks: boolean): void;
-}
-type Blends = Readonly<Record<string, Pixi.BLEND_MODES | undefined>>;
 
 const regionIndices = [0, 1, 2, 0, 2, 3];
 // The record stores BL, UL, UR, BR. The stock Pixi index payload uses UL, UR, BR, BL.
@@ -78,60 +26,9 @@ function refuse(code: string, ordinal: number, slot: string, detail: string): ne
   throw new Error(`PIXI_DIRECT_${code}: drawOrder[${ordinal}] slot "${slot}" ${detail}`);
 }
 
-class DirectDraw {
-  readonly positions: Float32Array;
-  readonly uvs: Float32Array;
-  readonly indices: Uint32Array;
-  uvToken = 0;
-  indexToken = 0;
-  tint = 0xffffff;
-  alpha = 1;
-
-  constructor(
-    readonly kind: DrawSlot['kind'],
-    size: number,
-    indexCount: number,
-    public texture: Pixi.Texture,
-    public blendMode: Pixi.BLEND_MODES,
-  ) {
-    this.positions = new Float32Array(size);
-    this.uvs = new Float32Array(size);
-    this.indices = new Uint32Array(indexCount);
-  }
-}
-
-class BatchElement implements Pixi.DefaultBatchableMeshElement {
-  readonly batcherName = 'default';
-  readonly topology = 'triangle-list';
-  readonly packAsQuad = false;
-  readonly indexOffset = 0;
-  readonly attributeOffset = 0;
-  roundPixels: 0 | 1 = 0;
-  color = 0xffffffff;
-  transform!: Pixi.Matrix;
-
-  _textureId = 0;
-  _attributeStart = 0;
-  _indexStart = 0;
-  _batcher!: Pixi.Batcher;
-  _batch!: Pixi.Batch;
-
-  constructor(private readonly draw: DirectDraw) {}
-
-  get positions() { return this.draw.positions; }
-  get uvs() { return this.draw.uvs; }
-  get indices() { return this.draw.indices; }
-  get texture() { return this.draw.texture; }
-  get blendMode() { return this.draw.blendMode; }
-  get attributeSize() { return this.positions.length / 2; }
-  get indexSize() { return this.indices.length; }
-
-  update(view: DirectView, roundPixels: 0 | 1): void {
-    this.transform = view.groupTransform;
-    this.color = ((this.draw.alpha * view.groupAlpha * 255) << 24) |
-      Pixi.multiplyColors(this.draw.tint, view.groupColor);
-    this.roundPixels = roundPixels;
-  }
+// Both buffers narrow JS numbers to Float32. Check before committing the draw.
+function fitsFloat32(value: number): boolean {
+  return Number.isFinite(value) && Number.isFinite(Math.fround(value));
 }
 
 interface DrawPlan {
@@ -237,8 +134,8 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
         const positions = numberSource(points);
         const start = numberOffset(points);
         for (let i = 0; i < count; i++) {
-          if (!Number.isFinite(positions[start + i])) {
-            refuse('GEOMETRY', ordinal, slot.slot, `expected a finite ${pointField}[${i}]`);
+          if (!fitsFloat32(positions[start + i])) {
+            refuse('GEOMETRY', ordinal, slot.slot, `found ${pointField}[${i}]=${positions[start + i]}; expected a finite Float32`);
           }
         }
         const tint = numberSource(slot.tint);
@@ -254,7 +151,7 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
       const uvToken = this.spanToken(slot.uvs, indexed);
       if (uvToken === 0 || old?.uvToken !== uvToken) {
         for (let i = 0; i < count; i++) {
-          if (!Number.isFinite(slot.uvs[i])) refuse('UV', ordinal, slot.slot, `expected finite uvs[${i}]`);
+          if (!fitsFloat32(slot.uvs[i])) refuse('UV', ordinal, slot.slot, `found uvs[${i}]=${slot.uvs[i]}; expected a finite Float32`);
         }
       }
 
@@ -361,123 +258,4 @@ export function createDirectView(refreshPages: () => boolean): DirectView {
     throw new Error(`PIXI_DIRECT_VERSION: found PixiJS ${pixiVersion}; expected ${version}`);
   }
   return new DirectViewClass(refreshPages);
-}
-
-interface PackedView {
-  layout: number;
-  elements: BatchElement[];
-}
-
-const instructionOwners = new WeakMap<Pixi.InstructionSet, DirectPipe>();
-
-class DirectPipe implements Pixi.RenderPipe<DirectView> {
-  private readonly submissions = new WeakMap<Pixi.InstructionSet, WeakMap<DirectView, PackedView>>();
-  private readonly instructionSets = new Map<number, WeakRef<Pixi.InstructionSet>>();
-  private destroyed = false;
-
-  constructor(private readonly renderer: Pixi.WebGLRenderer) {
-    pipes++;
-  }
-
-  prepare(view: DirectView): void {
-    const group = view.renderGroup ?? view.parentRenderGroup;
-    if (!group) return;
-    const instructions = group.instructionSet;
-    const owner = instructionOwners.get(instructions);
-    if (owner !== this) {
-      owner?.destroyInstructionSet(instructions);
-      instructionOwners.set(instructions, this);
-      group.structureDidChange = true;
-    }
-  }
-
-  validateRenderable(view: DirectView): boolean {
-    assertDirectRenderer(this.renderer.type, pixiVersion);
-    return this.packed(view)?.layout !== view.layout;
-  }
-
-  addRenderable(view: DirectView, instructions: Pixi.InstructionSet): void {
-    assertDirectRenderer(this.renderer.type, pixiVersion);
-    let entries = this.submissions.get(instructions);
-    if (!entries) {
-      entries = new WeakMap();
-      this.submissions.set(instructions, entries);
-      this.instructionSets.set(instructions.uid, new WeakRef(instructions));
-    }
-    let entry = entries.get(view);
-    if (entry?.layout !== view.layout) {
-      entry = { layout: view.layout, elements: view.draws.map((draw) => new BatchElement(draw)) };
-      entries.set(view, entry);
-    }
-    const batch = this.renderer.renderPipes.batch;
-    const roundPixels = (this.renderer._roundPixels | view._roundPixels) as 0 | 1;
-    let blend: Pixi.BLEND_MODES = 'normal';
-    for (const element of entry.elements) {
-      element.update(view, roundPixels);
-      // Break explicitly at blend boundaries. The 8.22 batcher assigns the
-      // first texture's tick before its implicit break changes the tick.
-      if (element.blendMode !== blend) {
-        batch.break(instructions);
-        blend = element.blendMode;
-      }
-      batch.addToBatch(element, instructions);
-      // Pixi chooses index width by index count. A sparse mesh can still
-      // reference a packed vertex above the Uint16 range.
-      const batcher = element._batcher;
-      if (element._attributeStart / 6 + element.attributeSize > 65536 &&
-          batcher.indexBuffer instanceof Uint16Array) {
-        const indices = new Uint32Array(Math.max(65536, batcher.indexSize));
-        indices.set(batcher.indexBuffer);
-        batcher.indexBuffer = indices;
-      }
-    }
-    if (blend !== 'normal') batch.break(instructions);
-  }
-
-  updateRenderable(view: DirectView): void {
-    assertDirectRenderer(this.renderer.type, pixiVersion);
-    const entry = this.packed(view);
-    if (entry?.layout !== view.layout) return;
-    const roundPixels = (this.renderer._roundPixels | view._roundPixels) as 0 | 1;
-    for (const element of entry.elements) {
-      element.update(view, roundPixels);
-      element._batcher.updateElement(element);
-    }
-  }
-
-  destroyInstructionSet(instructions: Pixi.InstructionSet): void {
-    if (!this.instructionSets.delete(instructions.uid)) return;
-    this.submissions.delete(instructions);
-    this.renderer.renderPipes.batch.destroyInstructionSet(instructions);
-    if (instructionOwners.get(instructions) === this) instructionOwners.delete(instructions);
-  }
-
-  destroy(): void {
-    if (this.destroyed) return;
-    this.destroyed = true;
-    for (const reference of this.instructionSets.values()) {
-      const instructions = reference.deref();
-      if (instructions) this.destroyInstructionSet(instructions);
-    }
-    this.instructionSets.clear();
-    pipes--;
-  }
-
-  private packed(view: DirectView): PackedView | undefined {
-    const instructions = (view.renderGroup ?? view.parentRenderGroup)?.instructionSet;
-    return instructions && this.submissions.get(instructions)?.get(view);
-  }
-}
-
-function directPipeFor(renderer: Pixi.Renderer): DirectPipe {
-  assertDirectRenderer(renderer.type, pixiVersion);
-  const webgl = renderer as Pixi.WebGLRenderer;
-  const renderPipes = webgl.renderPipes as typeof webgl.renderPipes & { rigDirect?: DirectPipe };
-  // Only a switched view reaching this renderer needs a pipe.
-  if (!renderPipes.rigDirect) {
-    const pipe = new DirectPipe(webgl);
-    renderPipes.rigDirect = pipe;
-    webgl.runners.destroy.add(pipe);
-  }
-  return renderPipes.rigDirect;
 }
