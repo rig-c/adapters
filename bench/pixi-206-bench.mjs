@@ -1,7 +1,7 @@
 // bun bench/pixi-206-bench.mjs --baseline DIR --revision SHA --rigs public/bench
 // DIR is the extracted repository. Each arm gets a fresh page and the same installed dependencies.
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { chromium } from '@playwright/test';
@@ -35,7 +35,8 @@ async function bundle(dir) {
     'pixi-206-adapter': resolve(dir, 'packages/pixi/src/index.ts'),
     '@rig-c/adapters-shared': resolve(root, 'packages/shared/src/index.ts'),
     '@rig-c/play': resolve(root, 'node_modules/@rig-c/play/dist/index.js'),
-    'pixi.js': resolve(root, 'node_modules/pixi.js/lib/index.mjs'),
+    // Resolve Pixi's imports beside its isolated dependencies in both arms.
+    'pixi.js': realpathSync(resolve(root, 'node_modules/pixi.js/lib/index.mjs')),
   };
   const result = await Bun.build({
     entrypoints: [resolve(root, 'bench/pixi-206-bench-browser.mjs')], target: 'browser', format: 'esm', minify: true,
