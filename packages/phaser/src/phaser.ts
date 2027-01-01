@@ -69,6 +69,32 @@ function rgb(r: number, g: number, b: number): number {
 /** The actual native scene object, including its inspectable GPU wrappers. */
 export type PhaserRegionView = SlotView;
 
+// A malformed field may have no prototype or shadow its conversion methods.
+function describe(value: unknown): string {
+  if (value !== null && typeof value === 'object') return 'object';
+  return typeof value === 'function' ? 'function' : String(value);
+}
+
+function requireIndex(values: object, index: number, field: string, detail: string): void {
+  if (!Object.hasOwn(values, index)) throw new Error(`${detail} is missing ${field}[${index}] (expected an own array entry)`);
+}
+
+// Live views have their own span contract. Detached records must supply the
+// fields consumed by the renderer, even when their prototype has defaults.
+const commonFields = ['slot', 'page', 'kind', 'blend', 'pma', 'tint', 'uvs'];
+const meshFields = [...commonFields, 'vertices', 'triangles'];
+const regionFields = [...commonFields, 'corners'];
+function checkSlotFields(slot: PosedSlot | DrawSlot, detail: string): void {
+  for (const field of slot.kind === 'mesh' ? meshFields : regionFields) {
+    if (!Object.hasOwn(slot, field)) throw new Error(`${detail} is missing its own ${field} (expected a posed slot field)`);
+  }
+  if ('dark' in slot && !Object.hasOwn(slot, 'dark')) throw new Error(`${detail} has inherited dark (expected own dark field)`);
+  if ('clip' in slot && !Object.hasOwn(slot, 'clip')) throw new Error(`${detail} has inherited clip (expected own clip field)`);
+  if (typeof slot.slot !== 'string' || typeof slot.page !== 'string') {
+    throw new Error(`${detail} has invalid keys (expected string slot and page names)`);
+  }
+}
+
 function assertFiniteValues(values: DrawNumbers, expectedLength: number, field: string, detail: string, indexed: boolean): void {
   const source = numberSource(values), offset = numberOffset(values), count = numberCount(values);
   if ((!indexed && !Array.isArray(values)) || count !== expectedLength) {
@@ -76,8 +102,9 @@ function assertFiniteValues(values: DrawNumbers, expectedLength: number, field: 
     throw new Error(`${detail} has invalid ${field} length ${actualLength} (expected ${expectedLength})`);
   }
   for (let i = 0; i < count; i++) {
+    if (!indexed) requireIndex(source, i, field, detail);
     const value = source[offset + i];
-    if (!Number.isFinite(value)) throw new Error(`${detail} has non-finite ${field}[${i}]=${value} (expected finite number)`);
+    if (!Number.isFinite(value)) throw new Error(`${detail} has non-finite ${field}[${i}]=${describe(value)} (expected finite number)`);
   }
 }
 
@@ -192,13 +219,18 @@ export class PhaserRenderer {
   private readonly submitter: FrameSubmitter;
   private readonly blendModes: Record<BlendMode, number>;
   private readonly native: Phaser.Renderer.WebGL.WebGLRenderer;
+  private readonly manager: Phaser.Textures.TextureManager;
+  private readonly world = new Phaser.GameObjects.Components.TransformMatrix();
+  private readonly parent = new Phaser.GameObjects.Components.TransformMatrix();
   private readonly liveViews = new LiveDrawViews('PhaserRenderer');
   private readonly retainedRuntimeFrame = new RetainedRuntimeFrame('PhaserRenderer');
   private clips: Array<ClipPair & { key: string }> = [];
+  private rendering = false;
   private disposed = false;
   private accepted: PosedFrame | null = null;
   private hasRetained = false;
   get drawnFrame(): PosedFrame | null {
+    if (this.disposed) return null;
     if (this.accepted) return this.accepted;
     if (!this.hasRetained) return null;
     this.accepted = this.retainedRuntimeFrame.snapshot();
@@ -208,11 +240,13 @@ export class PhaserRenderer {
   set alwaysReuploadGeometry(value: boolean) { this.submitter.alwaysReuploadGeometry = value; }
 
   constructor(readonly container: Phaser.GameObjects.Container, readonly assets: ModelAssets) {
+    if (container.isDestroyed || !container.scene) throw new Error('PhaserRenderer: destroyed container (expected a live scene container)');
     const native = container.scene.sys.game.renderer;
     if (!(native instanceof Phaser.Renderer.WebGL.WebGLRenderer)) throw new Error('PhaserRenderer: scene renderer must be Phaser WebGLRenderer (found Canvas or HEADLESS)');
     this.native = native;
-    this.submitter = new FrameSubmitter(native);
+    this.manager = container.scene.textures;
     this.blendModes = blendModesFor(native);
+    this.submitter = new FrameSubmitter(native);
     this.retainedRuntimeFrame.liveFrameChecks = false;
   }
 
@@ -220,7 +254,7 @@ export class PhaserRenderer {
     const pages = this.textures[pma ? 1 : 0];
     let entry = pages.get(image);
     if (!entry) {
-      entry = retainPage(this.native, this.container.scene.textures, image, pma, this);
+      entry = retainPage(this.native, this.manager, image, pma, this);
       pages.set(image, entry);
     }
     return entry.texture.key;
@@ -228,43 +262,63 @@ export class PhaserRenderer {
 
   render(frame: PosedFrame | LiveFrame): void {
     if (this.disposed) throw new Error('PhaserRenderer: render called after dispose (expected a live renderer)');
+    if (this.rendering) throw new Error('PhaserRenderer: render already in progress (expected the previous render to finish)');
+    if (this.container.isDestroyed || !this.container.scene) throw new Error('PhaserRenderer: destroyed container (expected a live scene container)');
     if (!frame || typeof frame !== 'object') throw new Error('PhaserRenderer: invalid frame.order (expected PosedFrame array)');
-    if ('order' in frame) {
-      if (!Array.isArray(frame.order)) throw new Error('PhaserRenderer: invalid frame.order (expected PosedFrame array)');
-      this.renderOrder(frame.order, false);
-      this.accepted = frame;
-      this.hasRetained = false;
-      return;
-    }
+    const posed = 'order' in frame;
+    this.rendering = true;
     try {
+      if (posed) {
+        if (!Object.hasOwn(frame, 'order') || !Array.isArray(frame.order)) throw new Error('PhaserRenderer: invalid frame.order (expected PosedFrame array)');
+        this.renderOrder(frame.order, false);
+        this.accepted = frame;
+        this.hasRetained = false;
+        return;
+      }
       this.renderOrder(this.liveViews.read(frame), true);
       this.retainedRuntimeFrame.capture(frame);
       this.accepted = null;
       this.hasRetained = true;
     } finally {
-      this.liveViews.release();
+      if (!posed) this.liveViews.release();
+      this.rendering = false;
+      if (this.disposed) this.releaseResources();
     }
   }
 
   private renderOrder(order: readonly (PosedSlot | DrawSlot)[], indexed: boolean): void {
+    // Validate the native Float32 result once, including ancestor transforms.
+    // Mirrored and zero scales are both valid.
+    const matrix = this.container.getWorldTransformMatrix(this.world, this.parent).matrix;
+    for (let i = 0; i < 6; i++) {
+      if (!Number.isFinite(matrix[i])) throw new Error(`PhaserRenderer: container transform[${i}]=${matrix[i]} (expected finite world matrix)`);
+    }
     const rows = this.rows;
     let stable = this.placed && rows.length === order.length;
     this.placed = false;
-    for (let i = 0; stable && i < order.length; i++) stable = rows[i].name === order[i].slot;
+    for (let i = 0; (stable || !indexed) && i < order.length; i++) {
+      if (!indexed) {
+        requireIndex(order, i, 'frame.order', 'PhaserRenderer: frame');
+        if (!order[i] || typeof order[i] !== 'object') throw new Error(`PhaserRenderer: invalid frame.order[${i}]=${describe(order[i])} (expected a posed slot)`);
+      }
+      if (stable) stable = rows[i].name === order[i].slot;
+    }
     const names = stable ? null : new Set<string>();
     let plans: Map<PosedClip | DrawClip, ClipPlan> | undefined;
     // Refuse malformed data before touching the previous accepted scene.
     for (let n = 0; n < order.length; n++) {
       const slot = order[n];
-      const detail = `PhaserRenderer: slot "${slot.slot}" on page "${slot.page}"`;
+      const detail = `PhaserRenderer: slot "${describe(slot.slot)}" on page "${describe(slot.page)}"`;
+      if (slot.kind !== 'region' && slot.kind !== 'mesh') throw new Error(`${detail} has unsupported kind "${describe((slot as {kind:unknown}).kind)}" (expected region or mesh)`);
+      if (!indexed) checkSlotFields(slot, detail);
       if (names?.has(slot.slot)) throw new Error(`${detail} repeats a slot name (expected unique names)`);
       names?.add(slot.slot);
-      if (slot.kind !== 'region' && slot.kind !== 'mesh') throw new Error(`${detail} has unsupported kind "${String((slot as {kind:unknown}).kind)}" (expected region or mesh)`);
-      if (typeof slot.pma !== 'boolean') throw new Error(`${detail} has invalid pma=${String(slot.pma)} (expected boolean)`);
+      if (typeof slot.pma !== 'boolean') throw new Error(`${detail} has invalid pma=${describe(slot.pma)} (expected boolean)`);
       const image = this.assets.pageImages.get(slot.page);
       if (!image) throw new Error(`${detail} is missing from assets.pageImages (expected loaded page)`);
-      if (!(image.naturalWidth > 0 && image.naturalHeight > 0)) {
-        throw new Error(`${detail} has naturalWidth=${image.naturalWidth} naturalHeight=${image.naturalHeight} (expected decoded page with positive dimensions)`);
+      const { naturalWidth, naturalHeight } = image;
+      if (!Number.isSafeInteger(naturalWidth) || naturalWidth <= 0 || !Number.isSafeInteger(naturalHeight) || naturalHeight <= 0) {
+        throw new Error(`${detail} has naturalWidth=${describe(naturalWidth)} naturalHeight=${describe(naturalHeight)} (expected decoded page with positive dimensions)`);
       }
       const coords = slot.kind === 'region' ? slot.corners : slot.vertices;
       const coordCount = numberCount(coords);
@@ -296,14 +350,24 @@ export class PhaserRenderer {
         if (!row.reuseIndex) {
           if ((!indexed && !Array.isArray(slot.triangles)) || slot.triangles.length < 3 || slot.triangles.length % 3 !== 0) throw new Error(`${detail} has invalid triangles (expected index triples)`);
           for (let i = 0; i < slot.triangles.length; i++) {
+            if (!indexed) requireIndex(slot.triangles, i, 'triangles', detail);
             const index = slot.triangles[i];
-            if (!Number.isInteger(index) || index < 0 || index >= coordCount / 2) throw new Error(`${detail} has triangle index ${index} (expected integer in 0..${coordCount / 2 - 1})`);
+            if (!Number.isInteger(index) || index < 0 || index >= coordCount / 2) throw new Error(`${detail} has triangle index ${describe(index)} (expected integer in 0..${coordCount / 2 - 1})`);
           }
         }
       }
       if (!row.reuseIndex) row.immutableIndex = isImmutableSpan(triangles, indexed);
-      if (!Object.hasOwn(BLEND_PHASER, slot.blend)) throw new Error(`${detail} has unsupported blend "${slot.blend}" (expected Normal, Additive, Multiply or Screen)`);
+      if (typeof slot.blend !== 'string' || !Object.hasOwn(BLEND_PHASER, slot.blend)) throw new Error(`${detail} has unsupported blend "${describe(slot.blend)}" (expected Normal, Additive, Multiply or Screen)`);
       if (slot.clip !== undefined && !plans?.has(slot.clip)) {
+        if (!indexed && slot.clip) {
+          const clip = slot.clip;
+          if (!Object.hasOwn(clip, 'polygon') || !Object.hasOwn(clip, 'inverse') || !Object.hasOwn(clip, 'convex')) {
+            throw new Error(`${detail} has invalid clip (expected own polygon, inverse and convex fields)`);
+          }
+          if (Array.isArray(clip.polygon)) {
+            for (let i = 0; i < clip.polygon.length; i++) requireIndex(clip.polygon, i, 'clip.polygon', detail);
+          }
+        }
         if (!this.native.gl.getContextAttributes()?.stencil) throw new Error(`${detail} requires stencil storage (expected WebGL stencil enabled)`);
         const points = clipPoints(slot.clip, detail, indexed);
         const key = JSON.stringify([slot.clip.inverse, points.map((p) => [p.x, p.y])]);
@@ -372,25 +436,38 @@ export class PhaserRenderer {
 
   dispose(): void {
     if (this.disposed) return;
+    // A native destroy listener can dispose while renderOrder still owns the
+    // rows. Block new work now and release once the outer call unwinds.
+    this.disposed = true;
+    if (!this.rendering) this.releaseResources();
+  }
+
+  private releaseResources(): void {
+    this.hasRetained = false; this.accepted = null;
     this.native.renderNodes.finishBatch();
     for (const pair of this.clips) { pair.close.destroy(); pair.open.destroy(); } this.clips = [];
     for (const view of this.views.values()) { this.submitter.remove(view); view.destroy(); } this.views.clear();
     this.submitter.dispose();
     for (const pages of this.textures) {
-      for (const entry of pages.values()) releasePage(this.native, this.container.scene.textures, entry, this);
+      // The caller may have destroyed the container, clearing container.scene.
+      for (const entry of pages.values()) releasePage(this.native, this.manager, entry, this);
       pages.clear();
     }
     this.rows.length = this.display.length = 0;
-    this.hasRetained = false; this.accepted = null; this.disposed = true;
   }
 }
 
 /** Read native Mesh2D vertices through its native Float32 world matrix. */
 export function readRegionScreenCorners(view: Phaser.GameObjects.Mesh2D): number[] {
+  if (view.isDestroyed) throw new Error(`PhaserRenderer: slot "${view.name}" has a destroyed view (expected a live mesh)`);
   const matrix = view.getWorldTransformMatrix();
   const result: number[] = [];
+  const point = { x: 0, y: 0 };
   for (let i = 0; i < view.vertices.length; i += 4) {
-    const point = matrix.transformPoint(view.vertices[i], view.vertices[i + 1]);
+    matrix.transformPoint(view.vertices[i], view.vertices[i + 1], point);
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      throw new Error(`PhaserRenderer: slot "${view.name}" transformed vertex ${i / 4} to (${point.x}, ${point.y}) (expected finite screen coordinates)`);
+    }
     result.push(point.x, point.y);
   }
   return result;
