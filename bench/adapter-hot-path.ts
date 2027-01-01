@@ -107,10 +107,41 @@ function numericBuffer(value: unknown): value is NumericBuffer {
   return ArrayBuffer.isView(value) && !(value instanceof DataView || value instanceof BigInt64Array || value instanceof BigUint64Array);
 }
 
-function copyLive(frame: LiveFrame): RuntimeFrame {
+function copyLive(frame: LiveFrame, previousGeneration = -1): RuntimeFrame {
   const { generation, count, vertices, tint, drawOrder, attachments } = frame;
   if (!numericBuffer(vertices) || !numericBuffer(tint) || !numericBuffer(drawOrder)) {
     throw new Error('ADAPTER_204_RUNTIME: raptor/walk needs native typed drawOrder, vertices and tint');
+  }
+  if (!Number.isSafeInteger(generation) || generation <= previousGeneration) {
+    throw new Error(`ADAPTER_204_RUNTIME: raptor/walk generation ${generation}, expected a safe integer above ${previousGeneration}`);
+  }
+  if (!Number.isSafeInteger(count) || count < 1 || count > drawOrder.length) {
+    throw new Error(`ADAPTER_204_RUNTIME: raptor/walk count ${count}, expected 1..${drawOrder.length}`);
+  }
+  if (!Array.isArray(attachments)) {
+    throw new Error(`ADAPTER_204_RUNTIME: raptor/walk attachments found ${typeof attachments}, expected an array`);
+  }
+  for (let i = 0; i < count; i++) {
+    const index = drawOrder[i];
+    if (!Number.isSafeInteger(index) || index < 0 || index >= attachments.length || !attachments[index]) {
+      throw new Error(`ADAPTER_204_RUNTIME: raptor/walk drawOrder[${i}] = ${index}, expected an attachment index`);
+    }
+    const entry = attachments[index];
+    if (!Number.isSafeInteger(entry.slotIndex) || entry.slotIndex < 0) {
+      throw new Error(`ADAPTER_204_RUNTIME: attachment ${index} slotIndex ${entry.slotIndex}, expected a nonnegative integer`);
+    }
+    for (const [name, buffer, offset, length] of [
+      ['vertices', vertices, entry.offset, entry.count], ['tint', tint, entry.slotIndex * 4, 4],
+    ] as const) {
+      if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 1 || offset + length > buffer.length) {
+        throw new Error(`ADAPTER_204_RUNTIME: attachment ${index} ${name} range ${offset}+${length} must fit ${buffer.length}`);
+      }
+      for (let j = offset; j < offset + length; j++) {
+        if (!Number.isFinite(buffer[j])) {
+          throw new Error(`ADAPTER_204_RUNTIME: attachment ${index} ${name}[${j}] = ${buffer[j]}, expected finite`);
+        }
+      }
+    }
   }
   const clips = new Map<LiveClip, LiveClip>();
   const rows = attachments.map((entry) => {
@@ -180,10 +211,18 @@ function capture(assets: ModelAssets, workload: Workload) {
     if (isLive && player.poser !== 'runtime') throw new Error(`ADAPTER_204_RUNTIME: "${workload.rig}" found poser "${player.poser}"; expected runtime`);
     const playback: Frame[] = [];
     const snapshots: PosedFrame[] = [];
+    let previousGeneration = -1;
     for (let i = 0; i < tapeLength; i++) {
       player.advance(animation.duration / tapeLength);
-      if (isLive) playback.push(copyLive(player.liveFrame()));
+      if (isLive) {
+        const frame = copyLive(player.liveFrame(), previousGeneration);
+        playback.push(frame);
+        previousGeneration = frame.generation;
+      }
       const snapshot = player.posedFrame();
+      if (isLive && snapshot.generation !== previousGeneration) {
+        throw new Error(`ADAPTER_204_RUNTIME: frame ${i} snapshot generation ${snapshot.generation}, expected ${previousGeneration}`);
+      }
       snapshots.push(snapshot);
       if (!isLive) playback.push(snapshot);
     }
@@ -210,6 +249,9 @@ function capture(assets: ModelAssets, workload: Workload) {
       }
     }
     const box = { x: (left + right) / 2, y: (bottom + top) / 2, half: Math.max(1, right - left, top - bottom) * 0.625 };
+    if (![box.x, box.y, box.half].every(Number.isFinite)) {
+      throw new Error(`ADAPTER_204_FIXTURE: "${workload.rig}" bounds ${left},${bottom}..${right},${top}, expected a finite viewport`);
+    }
     const first = playback[0];
     return {
       box,
@@ -230,9 +272,15 @@ function capture(assets: ModelAssets, workload: Workload) {
 }
 
 function median(values: readonly number[]): number {
-  const sorted = [...values].sort((a, b) => a - b);
+  const sorted = [...values];
+  if (!sorted.length || !sorted.every(Number.isFinite)) {
+    throw new Error('ADAPTER_204_METRIC: median needs a nonempty series of finite values');
+  }
+  sorted.sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+  const result = sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+  if (!Number.isFinite(result)) throw new Error(`ADAPTER_204_METRIC: median ${result}, expected finite`);
+  return result;
 }
 
 const metrics = ['adapterMs', 'hostMs', 'drawWithFenceMs'] as const;
@@ -241,21 +289,48 @@ type Sample = Record<Metric, number>;
 type Row = { arm: Arm; p50: Sample; raw: Sample[] };
 
 function summarize(blocks: readonly Row[][], metric: Metric) {
-  const armMedians = (arm: Arm) => blocks.map((block) => block.find((row) => row.arm === arm)!.p50[metric]);
-  const a1 = armMedians('A1'), a2 = armMedians('A2'), b = armMedians('B');
-  const baselineP50Ms = median(a1.map((value, index) => (value + a2[index]) / 2));
-  const pairedGainMs = a1.map((value, index) => (value + a2[index]) / 2 - b[index]);
+  if (blocks.length !== sequence.length) {
+    throw new Error(`ADAPTER_204_PROTOCOL: found ${blocks.length} blocks, expected ${sequence.length}`);
+  }
+  const medians: Record<Arm, number[]> = { A1: [], A2: [], B: [] };
+  for (const [index, order] of sequence.entries()) {
+    const block = blocks[index];
+    if (block?.length !== order.length || order.some((arm, i) => block[i]?.arm !== arm)) {
+      throw new Error(`ADAPTER_204_PROTOCOL: block ${index} found ${block?.map(row => row?.arm)}, expected ${order}`);
+    }
+    for (const row of block) {
+      if (row.raw?.length !== samples) {
+        throw new Error(`ADAPTER_204_PROTOCOL: block ${index} ${row.arm} found ${row.raw?.length} samples, expected ${samples}`);
+      }
+      const value = row.p50?.[metric];
+      if (!Number.isFinite(value) || value < 0) {
+        throw new Error(`ADAPTER_204_METRIC: block ${index} ${row.arm} ${metric} p50 ${value}, expected finite >= 0`);
+      }
+      medians[row.arm].push(value);
+    }
+  }
+  const { A1: a1, A2: a2, B: b } = medians;
+  const baseline = a1.map((value, index) => (value + a2[index]) / 2);
+  const baselineP50Ms = median(baseline);
+  const pairedGainMs = baseline.map((value, index) => value - b[index]);
   const aaSpreadMs = Math.max(...a1.map((value, index) => Math.abs(value - a2[index])));
   const noiseMs = Math.max(aaSpreadMs, timingFloorMs);
   const gainMs = median(pairedGainMs);
+  const gainPercent = baselineP50Ms > 0 ? 100 * gainMs / baselineP50Ms : null;
+  if (gainPercent !== null && !Number.isFinite(gainPercent)) {
+    throw new Error(`ADAPTER_204_METRIC: ${metric} gainPercent ${gainPercent}, expected finite`);
+  }
   const verdict = gainMs > noiseMs ? 'improvement-above-aa' : gainMs < -noiseMs ? 'regression-above-aa' : 'within-noise';
   return {
     a1P50Ms: median(a1), a2P50Ms: median(a2), bP50Ms: median(b), baselineP50Ms, pairedGainMs,
-    gainMs, gainPercent: baselineP50Ms > 0 ? 100 * gainMs / baselineP50Ms : null, aaSpreadMs, noiseMs, verdict,
+    gainMs, gainPercent, aaSpreadMs, noiseMs, verdict,
   };
 }
 
 function measure(host: Host, views: Map<Arm, View>, frames: readonly Frame[], label: string, control: boolean) {
+  if (frames.length !== 1 && frames.length !== tapeLength) {
+    throw new Error(`ADAPTER_204_PROTOCOL: ${label} found ${frames.length} frames, expected 1 or ${tapeLength}`);
+  }
   const { gl } = host;
   const replay = new Map(arms.map((arm) => [arm, liveReplay()] as const));
   const input = (arm: Arm, frame: Frame) => replay.get(arm)!(control && arm === 'B' ? frames[0] : frame);
@@ -270,6 +345,12 @@ function measure(host: Host, views: Map<Arm, View>, frames: readonly Frame[], la
   };
   const pixels = new Uint8Array(size * size * 4);
   const expected = new Uint8Array(pixels.length);
+  const first = frames.length > 1 && !('order' in frames[0]) ? new Uint8Array(pixels.length) : null;
+  const checkStale = () => {
+    if (!first || pixels.some((value, offset) => value !== first[offset])) {
+      throw new Error(`ADAPTER_204_CONTROL_INVALID: ${label} stale generation in B did not reproduce frame 0`);
+    }
+  };
   const checkpoints = frames.length === 1 ? [0] : [0, 1, Math.floor(frames.length / 2), frames.length - 1];
   const read = () => {
     gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
@@ -286,19 +367,23 @@ function measure(host: Host, views: Map<Arm, View>, frames: readonly Frame[], la
     if (!expected.some((value, offset) => offset % 4 === 3 && value > 0)) {
       throw new Error(`ADAPTER_204_PARITY: ${label} frame ${index} has empty A1 output`);
     }
+    if (index === 0) first?.set(expected);
     for (const arm of ['A2', 'B'] as const) {
       select(arm);
       draw(arm, frames[index]); read();
+      if (control && arm === 'B' && index > 0) checkStale();
       if (pixels.some((value, offset) => value !== expected[offset])) {
         throw new Error(`ADAPTER_204_PARITY: ${label} frame ${index} differs in ${arm}`);
       }
     }
   }
+  if (control) throw new Error(`ADAPTER_204_CONTROL_SURVIVED: ${label} stale generation`);
   let stalePixelsDetected = false;
-  if (!control && frames.length > 1 && !('order' in frames[0])) {
+  if (first) {
     // The expected buffer still holds A1 at the final moving checkpoint.
     select('B');
     draw('B', frames[0]); read();
+    checkStale();
     stalePixelsDetected = pixels.some((value, offset) => value !== expected[offset]);
     if (!stalePixelsDetected) throw new Error(`ADAPTER_204_CONTROL_SURVIVED: ${label} stale generation`);
   }
@@ -319,6 +404,10 @@ function measure(host: Host, views: Map<Arm, View>, frames: readonly Frame[], la
       const hostEnd = performance.now();
       gl.finish();
       const end = performance.now();
+      if (!Number.isFinite(start) || !Number.isFinite(adapterEnd) || !Number.isFinite(hostEnd) || !Number.isFinite(end) ||
+          start < 0 || start > adapterEnd || adapterEnd > hostEnd || hostEnd > end) {
+        throw new Error(`ADAPTER_204_TIMER: ${label} ${arm} sample ${i} found ${start},${adapterEnd},${hostEnd},${end}, expected finite monotonic timestamps`);
+      }
       raw.push({ adapterMs: adapterEnd - start, hostMs: hostEnd - adapterEnd, drawWithFenceMs: end - start });
     }
     check(arm);
@@ -332,6 +421,15 @@ function measure(host: Host, views: Map<Arm, View>, frames: readonly Frame[], la
 }
 
 async function runAdapterHotPath(options: Options) {
+  if (options?.host !== 'phaser' && options?.host !== 'three') {
+    throw new Error(`ADAPTER_204_ARGS: host ${options?.host}, expected phaser or three`);
+  }
+  if (options.control !== 'none' && options.control !== 'stale-generation') {
+    throw new Error(`ADAPTER_204_ARGS: control ${options.control}, expected none or stale-generation`);
+  }
+  if (typeof options.baselineUrl !== 'string' || !options.baselineUrl.trim()) {
+    throw new Error('ADAPTER_204_ARGS: expected a nonempty baselineUrl');
+  }
   if (!crossOriginIsolated) throw new Error('ADAPTER_204_TIMER: expected cross-origin isolation');
   const createHost = await hostFactory(options);
   const results = [];

@@ -26,6 +26,18 @@ import {
   comparePixelBuffers,
 } from './pixels.ts';
 
+function requireDrawCalls(label: string, value: number): number {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`BENCH_METRIC: ${label} drawCalls found ${value}, expected a positive integer`);
+  }
+  return value;
+}
+
+const pixelMetrics = [
+  'wholeCanvasMae', 'contentUnionMae', 'badRatio', 'contentMismatch',
+  'maxDelta', 'bad', 'rawBad', 'contentA', 'contentB', 'contentUnion',
+] as const;
+
 export async function checkCorrectness(
   skeleton: BenchSkeleton,
   options: {
@@ -35,14 +47,33 @@ export async function checkCorrectness(
     arm?: 'rig-c-pixi' | 'rig-c-pixi-compare';
   } = {},
 ): Promise<CorrectnessResult> {
-  const baseUrl = options.baseUrl ?? '/bench';
-  const candidateArm = options.arm ?? 'rig-c-pixi';
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new Error(`BENCH_WORKLOAD: options found ${String(options)}, expected a correctness options object`);
+  }
+  const { baseUrl = '/bench', arm: candidateArm = 'rig-c-pixi', mutant = 'none', times: requested = [0, 0.35, 0.7] } = options;
+  if (candidateArm !== 'rig-c-pixi' && candidateArm !== 'rig-c-pixi-compare') {
+    throw new Error(`BENCH_ARM_UNKNOWN: ${candidateArm}, expected rig-c-pixi or rig-c-pixi-compare`);
+  }
+  if (mutant !== 'none' && mutant !== 'time-offset') {
+    throw new Error(`BENCH_WORKLOAD: mutant found ${mutant}, expected none or time-offset`);
+  }
+  if (!Array.isArray(requested) || !requested.length) {
+    throw new Error('BENCH_WORKLOAD: times expected a nonempty array');
+  }
+  // Snapshot the request before the first await, including holes in sparse arrays.
+  const times = [...requested];
+  for (const [index, time] of times.entries()) {
+    if (!Number.isFinite(time) || time < 0) {
+      throw new Error(`BENCH_WORKLOAD: times[${index}] found ${time}, expected finite >= 0`);
+    }
+    if (mutant === 'time-offset' && time + 0.15 === time) {
+      throw new Error(`BENCH_WORKLOAD: times[${index}] found ${time}, time-offset must advance the pose`);
+    }
+  }
   await verifyAssets(skeleton, baseUrl);
   const { renderer } = await getRenderer();
   const gl = renderer.gl;
   const placement = SKELETON_PLACEMENT[skeleton];
-  const times = options.times ?? [0, 0.35, 0.7];
-  const mutant = options.mutant ?? 'none';
 
   const [official, rigAssets] = await Promise.all([
     loadSpineOfficial(skeleton, baseUrl),
@@ -90,6 +121,16 @@ export async function checkCorrectness(
       stageB.destroy({ children: true });
 
       const diff = comparePixelBuffers(pixelsA, pixelsB, CANVAS_WIDTH, CANVAS_HEIGHT);
+      // A failed read or invalid metric must not count as a killed time-offset mutant.
+      for (const name of pixelMetrics) {
+        const value = diff[name];
+        if (!Number.isFinite(value) || value < 0) {
+          throw new Error(`BENCH_METRIC: ${skeleton} at ${time} ${name} found ${value}, expected finite >= 0`);
+        }
+      }
+      if (mutant === 'time-offset' && (!diff.contentA || !diff.contentB)) {
+        throw new Error(`BENCH_METRIC: ${skeleton} at ${time} time-offset content ${diff.contentA}/${diff.contentB}, expected both frames nonempty`);
+      }
       const samplePass =
         diff.contentUnion > 5000 &&
         diff.wholeCanvasMae <= WHOLE_CANVAS_MAE_LIMIT &&
@@ -127,12 +168,28 @@ export async function checkCorrectness(
   };
 }
 
+function firstFrameMetrics(arm: BenchArm, elapsed: number, draws: number) {
+  if (!Number.isFinite(elapsed) || elapsed < 0) {
+    throw new Error(`BENCH_METRIC: ${arm} loadMs found ${elapsed}, expected finite >= 0`);
+  }
+  return { loadMs: Number(elapsed.toFixed(3)), drawCalls: requireDrawCalls(arm, draws) };
+}
+
 export async function measureLoadToFirstFrame(
   skeleton: BenchSkeleton,
   arm: BenchArm,
   runIndex = 0,
   baseUrl = '/bench',
 ): Promise<{ skeleton: BenchSkeleton; arm: BenchArm; loadMs: number; drawCalls: number }> {
+  if (skeleton !== 'spineboy' && skeleton !== 'raptor') {
+    throw new Error(`BENCH_SKELETON_UNKNOWN: ${skeleton}, expected spineboy or raptor`);
+  }
+  if (arm !== 'spine-pixi-v8' && arm !== 'rig-c-pixi' && arm !== 'rig-c-pixi-compare') {
+    throw new Error(`BENCH_ARM_UNKNOWN: ${arm}, expected spine-pixi-v8, rig-c-pixi or rig-c-pixi-compare`);
+  }
+  if (!Number.isSafeInteger(runIndex) || runIndex < 0) {
+    throw new Error(`BENCH_WORKLOAD: runIndex found ${runIndex}, expected a nonnegative integer`);
+  }
   const { renderer, counters } = await getRenderer();
   const gl = renderer.gl;
   const placement = SKELETON_PLACEMENT[skeleton];
@@ -143,7 +200,6 @@ export async function measureLoadToFirstFrame(
   gl.finish();
 
   const t0 = performance.now();
-  let drawCalls = 0;
 
   if (arm === 'spine-pixi-v8') {
     const official = await loadSpineOfficial(skeleton, baseUrl, cb, 'no-store');
@@ -159,13 +215,13 @@ export async function measureLoadToFirstFrame(
     counters.reset();
     renderer.render({ container: stage });
     gl.finish();
-    const loadMs = Number((performance.now() - t0).toFixed(3));
-    drawCalls = counters.drawCalls;
+    const elapsed = performance.now() - t0;
+    const drawCalls = counters.drawCalls;
     stage.removeChildren();
     spine.destroy({ children: true });
     stage.destroy({ children: true });
     official.dispose();
-    return { skeleton, arm, loadMs, drawCalls };
+    return { skeleton, arm, ...firstFrameMetrics(arm, elapsed, drawCalls) };
   }
 
   const assets = await loadRigPlayModel(skeleton, baseUrl, cb, arm);
@@ -183,12 +239,12 @@ export async function measureLoadToFirstFrame(
   counters.reset();
   renderer.render({ container: stage });
   gl.finish();
-  const loadMs = Number((performance.now() - t0).toFixed(3));
-  drawCalls = counters.drawCalls;
+  const elapsed = performance.now() - t0;
+  const drawCalls = counters.drawCalls;
   stage.removeChildren();
   rig.destroy({ children: true });
   stage.destroy({ children: true });
-  return { skeleton, arm, loadMs, drawCalls };
+  return { skeleton, arm, ...firstFrameMetrics(arm, elapsed, drawCalls) };
 }
 
 export async function checkDrawCallMutants(baseUrl = '/bench'): Promise<DrawCallMutantResult> {
@@ -279,6 +335,9 @@ export async function checkDrawCallMutants(baseUrl = '/bench'): Promise<DrawCall
   for (const r of rigs3) r.destroy({ children: true });
   stage3.destroy({ children: true });
 
+  requireDrawCalls('renderGroupMutantSpineboy100x', renderGroupMutantSpineboy100x);
+  requireDrawCalls('meshBatchAutoMutantRaptor100x', meshBatchAutoMutantRaptor100x);
+  requireDrawCalls('combinedMutantRaptor100x', combinedMutantRaptor100x);
   return {
     renderGroupMutantSpineboy100x,
     meshBatchAutoMutantRaptor100x,
