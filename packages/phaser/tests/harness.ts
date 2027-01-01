@@ -1,6 +1,7 @@
 import { getPhaserLivePageTextureCount, getPhaserPageRefCount } from '../src/index.ts';
 import * as liveHarness from './live-harness.ts';
 import * as meshHarness from './full-harness.ts';
+import * as dirtyHarness from './dirty-probe.ts';
 import { CanvasRenderer, RigPlayer, type ModelAssets, type PosedFrame, type PosedRegion } from '@rig-c/play';
 import Phaser from 'phaser';
 import { BLEND_PHASER, PhaserRenderer, type PhaserRegionView, readRegionScreenCorners, tintToPhaser } from '../src/index.ts';
@@ -267,3 +268,6 @@ window.phaserLiveHarness = liveHarness;
 const boundaries = { PhaserRenderer, gameFor, regionFrame, views, tintToPhaser, getPhaserLivePageTextureCount, getPhaserPageRefCount };
 declare global { interface Window { phaserBoundaries: typeof boundaries } }
 window.phaserBoundaries = boundaries;
+
+declare global { interface Window { phaserDirtyHarness: typeof dirtyHarness } }
+window.phaserDirtyHarness = dirtyHarness;

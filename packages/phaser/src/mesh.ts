@@ -50,7 +50,7 @@ export interface SlotView extends Phaser.GameObjects.Mesh2D {
   slotDark: [number, number, number];
   slotBuffers?: SlotBuffers;
 }
-const regionTriangles = [0, 1, 2, 0, 2, 3];
+export const regionTriangles = Object.freeze([0, 1, 2, 0, 2, 3]);
 
 function unbindVAO(renderer: Renderer): void {
   const update = renderer.glWrapper.updateVAO as unknown as (state: { vao: VAO | null }) => void;
@@ -63,21 +63,23 @@ function deleteVAO(renderer: Renderer, vao: VAO): void {
   vao.destroy();
 }
 
-function toFloat32(source: LiveNumbers): Float32Array<ArrayBuffer> {
-  const out = new Float32Array(source.length);
-  for (let i = 0; i < source.length; i++) out[i] = source[i];
-  return out;
+// The wrapper stores the last bound values per program. A queued request
+// (including one left by a failed draw or context restore) must be overridden.
+function setColor(program: Program, name: string, color: number[]): void {
+  const current = program.glUniforms.get(name)?.value;
+  if (!current || typeof current === 'number' || current[0] !== Math.fround(color[0]) ||
+      current[1] !== Math.fround(color[1]) || current[2] !== Math.fround(color[2]) ||
+      program.uniformRequests.has(name)) program.setUniform(name, color);
 }
 
-function toUint16(source: LiveNumbers): Uint16Array<ArrayBuffer> {
-  const out = new Uint16Array(source.length);
-  for (let i = 0; i < source.length; i++) out[i] = source[i];
-  return out;
+function setScalar(program: Program, name: string, value: number): void {
+  if (program.glUniforms.get(name)?.value !== value || program.uniformRequests.has(name)) program.setUniform(name, value);
 }
 
 /** Native standalone drawing: positions change independently of UV/topology. */
 export class FrameSubmitter extends Phaser.Renderer.WebGL.RenderNodes.RenderNode {
   readonly program: Program;
+  private readonly point = new Phaser.Math.Vector2();
   private readonly owned = new Map<SlotView, SlotBuffers>();
   /** Deliberately exposed diagnostic control; it forces actual native uploads. */
   alwaysReuploadGeometry = false;
@@ -93,8 +95,12 @@ export class FrameSubmitter extends Phaser.Renderer.WebGL.RenderNodes.RenderNode
     const vertexCount = view.vertices.length / 4;
     unbindVAO(renderer);
     const position = renderer.createVertexBuffer(new ArrayBuffer(vertexCount * 8), gl.DYNAMIC_DRAW);
-    const uv = renderer.createVertexBuffer(toFloat32(slot.uvs).buffer, gl.STATIC_DRAW);
-    const index = renderer.createIndexBuffer(toUint16(triangles).buffer, gl.STATIC_DRAW);
+    const uvData = new Float32Array(slot.uvs.length);
+    uvData.set(slot.uvs);
+    const uv = renderer.createVertexBuffer(uvData.buffer, gl.STATIC_DRAW);
+    const indexData = new Uint16Array(triangles.length);
+    indexData.set(triangles);
+    const index = renderer.createIndexBuffer(indexData.buffer, gl.STATIC_DRAW);
     const vao = this.createVAO(position, uv, index, vertexCount);
     const buffers: SlotBuffers = { position, uv, index, vao, uvs: slot.uvs, triangles, count: triangles.length };
     this.owned.set(view, buffers); view.slotBuffers = buffers;
@@ -109,7 +115,7 @@ export class FrameSubmitter extends Phaser.Renderer.WebGL.RenderNodes.RenderNode
     return createVAO.call(renderer, this.program, index, [pLayout, uvLayout]);
   }
 
-  syncBuffers(view: SlotView, slot: PosedSlot | DrawSlot): SlotBuffers {
+  syncBuffers(view: SlotView, slot: PosedSlot | DrawSlot, uvChanged = false, indexChanged = false): SlotBuffers {
     const renderer = this.renderer;
     const triangles = slot.kind === 'region' ? regionTriangles : slot.triangles;
     let buffers = this.owned.get(view);
@@ -122,6 +128,11 @@ export class FrameSubmitter extends Phaser.Renderer.WebGL.RenderNodes.RenderNode
       }
       return buffers;
     }
+    const vertexCount = view.vertices.length / 4;
+    const resize = buffers.position.dataBuffer.byteLength !== vertexCount * 8;
+    const writeUV = uvChanged || this.alwaysReuploadGeometry || buffers.uvs !== slot.uvs;
+    const writeIndex = indexChanged || this.alwaysReuploadGeometry || buffers.triangles !== triangles;
+    if (!resize && !writeUV && !writeIndex) return buffers;
     let rebuildVAO = false;
     const replace = (field: 'position' | 'uv' | 'index', values: Float32Array<ArrayBuffer> | Uint16Array<ArrayBuffer>, index = false) => {
       if (!rebuildVAO) { deleteVAO(renderer, buffers!.vao); rebuildVAO = true; }
@@ -129,18 +140,28 @@ export class FrameSubmitter extends Phaser.Renderer.WebGL.RenderNodes.RenderNode
       unbindVAO(renderer);
       buffers![field] = index ? renderer.createIndexBuffer(values.buffer, renderer.gl.STATIC_DRAW) : renderer.createVertexBuffer(values.buffer, field === 'position' ? renderer.gl.DYNAMIC_DRAW : renderer.gl.STATIC_DRAW);
     };
-    const vertexCount = view.vertices.length / 4;
-    if (buffers.position.dataBuffer.byteLength !== vertexCount * 8) replace('position', new Float32Array(vertexCount * 2));
-    if (this.alwaysReuploadGeometry || buffers.uvs !== slot.uvs) {
-      const values = toFloat32(slot.uvs);
-      if (buffers.uv.dataBuffer.byteLength !== values.byteLength) replace('uv', values);
-      else { buffers.uv.viewF32!.set(values); buffers.uv.update(); }
+    if (resize) replace('position', new Float32Array(vertexCount * 2));
+    if (writeUV) {
+      if (buffers.uv.dataBuffer.byteLength !== slot.uvs.length * 4) {
+        const values = new Float32Array(slot.uvs.length);
+        values.set(slot.uvs);
+        replace('uv', values);
+      } else {
+        buffers.uv.viewF32!.set(slot.uvs);
+        buffers.uv.update();
+      }
       buffers.uvs = slot.uvs;
     }
-    if (this.alwaysReuploadGeometry || buffers.triangles !== triangles) {
-      const values = toUint16(triangles);
-      if (buffers.index.dataBuffer.byteLength !== values.byteLength) replace('index', values, true);
-      else { unbindVAO(renderer); buffers.index.viewU16!.set(values); buffers.index.update(); }
+    if (writeIndex) {
+      if (buffers.index.dataBuffer.byteLength !== triangles.length * 2) {
+        const values = new Uint16Array(triangles.length);
+        values.set(triangles);
+        replace('index', values, true);
+      } else {
+        unbindVAO(renderer);
+        buffers.index.viewU16!.set(triangles);
+        buffers.index.update();
+      }
       buffers.triangles = triangles; buffers.count = triangles.length;
     }
     if (rebuildVAO) buffers.vao = this.createVAO(buffers.position, buffers.uv, buffers.index, vertexCount);
@@ -157,7 +178,7 @@ export class FrameSubmitter extends Phaser.Renderer.WebGL.RenderNodes.RenderNode
     const buffers = this.owned.get(view) ?? this.syncBuffers(view, slot);
     if (this.alwaysReuploadGeometry) { buffers.uv.update(); unbindVAO(renderer); buffers.index.update(); }
     transformer.setupMatrix(context, view, parentMatrix);
-    const point = new Phaser.Math.Vector2();
+    const point = this.point;
     const positions = buffers.position.viewF32!;
     let changed = false;
     for (let i = 0; i < view.vertices.length; i += 4) {
@@ -172,11 +193,11 @@ export class FrameSubmitter extends Phaser.Renderer.WebGL.RenderNodes.RenderNode
     try {
       renderer.setProjectionMatrixFromDrawingContext(drawContext);
       this.program.setUniform('uProjection', renderer.projectionMatrix.val);
-      this.program.setUniform('uTexture', 0);
-      this.program.setUniform('uFlipV', view.flipV ? 1 : 0);
-      this.program.setUniform('uLight', view.slotLight);
-      this.program.setUniform('uDark', view.slotDark);
-      this.program.setUniform('uAlpha', view.alpha);
+      setScalar(this.program, 'uTexture', 0);
+      setScalar(this.program, 'uFlipV', view.flipV ? 1 : 0);
+      setColor(this.program, 'uLight', view.slotLight);
+      setColor(this.program, 'uDark', view.slotDark);
+      setScalar(this.program, 'uAlpha', view.alpha);
       const page = view.texture.source[0].glTexture;
       if (!page) throw new Error(`PhaserRenderer: slot "${slot.slot}" has no native texture (expected uploaded page)`);
       renderer.drawElements(drawContext, [page], this.program, buffers.vao, buffers.count, 0, renderer.gl.TRIANGLES);

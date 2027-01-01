@@ -12,7 +12,7 @@ import {
   RetainedRuntimeFrame,
 } from '@rig-c/adapters-shared';
 import type { BlendMode, LiveFrame, ModelAssets, PosedClip, PosedFrame, PosedSlot } from '@rig-c/play';
-import { FrameSubmitter, type SlotView } from './mesh.ts';
+import { FrameSubmitter, regionTriangles, type SlotView } from './mesh.ts';
 import { clipPoints, createClipPair, type ClipPair } from './clip.ts';
 import Phaser from 'phaser';
 
@@ -59,8 +59,11 @@ function blendModesFor(renderer: Phaser.Renderer.WebGL.WebGLRenderer): Record<Bl
 /** Phaser's native tint is RGB8; opacity remains the object's scalar alpha. */
 export function tintToPhaser(tint: readonly [number, number, number, number]): { color: number; alpha: number } {
   assertFiniteValues(tint, 4, 'tint', 'tintToPhaser', false);
-  const [r, g, b] = tint.map((value) => Math.round(clamp01(value) * 255));
-  return { color: (r << 16) | (g << 8) | b, alpha: clamp01(tint[3]) };
+  return { color: rgb(tint[0], tint[1], tint[2]), alpha: clamp01(tint[3]) };
+}
+
+function rgb(r: number, g: number, b: number): number {
+  return (Math.round(clamp01(r) * 255) << 16) | (Math.round(clamp01(g) * 255) << 8) | Math.round(clamp01(b) * 255);
 }
 
 /** The actual native scene object, including its inspectable GPU wrappers. */
@@ -78,9 +81,113 @@ function assertFiniteValues(values: DrawNumbers, expectedLength: number, field: 
   }
 }
 
+interface SlotRow {
+  name: string;
+  image: HTMLImageElement;
+  view?: SlotView;
+  immutableUV: boolean;
+  immutableIndex: boolean;
+  reuseUV: boolean;
+  reuseIndex: boolean;
+  live: boolean;
+}
+
+interface ClipPlan { key: string; points: Phaser.Math.Vector2[] }
+
+function updateView(view: SlotView, slot: DrawSlot | PosedSlot, row: SlotRow, indexed: boolean,
+  submitter: FrameSubmitter, blend: Phaser.BlendModes): void {
+  const coords = slot.kind === 'region' ? slot.corners : slot.vertices;
+  const source = numberSource(coords), offset = numberOffset(coords), count = numberCount(coords);
+  const vertices = view.vertices;
+  let uvChanged = vertices.length !== count * 2;
+  if (uvChanged) vertices.length = count * 2;
+  if (source instanceof Float64Array) {
+    for (let i = offset, out = 0; i < offset + count; i += 2, out += 4) {
+      vertices[out] = source[i];
+      vertices[out + 1] = -source[i + 1];
+    }
+  } else {
+    for (let i = 0; i < count; i += 2) {
+      vertices[i * 2] = source[offset + i];
+      vertices[i * 2 + 1] = -source[offset + i + 1];
+    }
+  }
+
+  // Mutable arrays can change in place. Compare with the owned native view
+  // before overwriting it, including changes that preserve the vertex count.
+  if (!row.reuseUV) {
+    const uvs = slot.uvs;
+    for (let i = 0, out = 2; i < count; i += 2, out += 4) {
+      const u = uvs[i], v = uvs[i + 1];
+      if (vertices[out] !== u || vertices[out + 1] !== v) {
+        vertices[out] = u; vertices[out + 1] = v;
+        uvChanged = true;
+      }
+    }
+  }
+  let indexChanged = false;
+  if (!row.reuseIndex) {
+    const triangles = slot.kind === 'region' ? regionTriangles : slot.triangles;
+    const indices = view.indices;
+    const length = triangles.length / 3 * 4;
+    indexChanged = indices.length !== length;
+    if (indexChanged) indices.length = length;
+    for (let i = 0, out = 0; i < triangles.length; i += 3, out += 4) {
+      const a = triangles[i], b = triangles[i + 1], c = triangles[i + 2];
+      if (indices[out] !== a || indices[out + 1] !== b || indices[out + 2] !== c) {
+        indices[out] = a; indices[out + 1] = b; indices[out + 2] = c; indices[out + 3] = 0;
+        indexChanged = true;
+      }
+    }
+  }
+  if (slot.kind === 'region') {
+    if (!view.useOrderedIndices || indexChanged) view.buildOrderedIndices(2, true);
+  } else if (view.useOrderedIndices) {
+    view.useOrderedIndices = false;
+    view.indicesOrdered = null;
+  }
+  submitter.syncBuffers(view, slot, uvChanged, indexChanged);
+  const tint = numberSource(slot.tint), start = numberOffset(slot.tint);
+  const r = tint[start], g = tint[start + 1], b = tint[start + 2], a = tint[start + 3];
+  const light = view.slotLight;
+  if (light[0] !== r || light[1] !== g || light[2] !== b) {
+    light[0] = r; light[1] = g; light[2] = b;
+  }
+  for (let i = 0; i < 3; i++) {
+    const value = slot.dark?.[i] ?? 0;
+    if (view.slotDark[i] !== value) view.slotDark[i] = value;
+  }
+  if (!indexed) {
+    view.posedSlot = slot as PosedSlot;
+  } else {
+    const prior = view.posedSlot;
+    if (!row.live || !prior || prior.page !== slot.page || prior.pma !== slot.pma || prior.kind !== slot.kind ||
+        prior.blend !== slot.blend || (prior.kind === 'region' && slot.kind === 'region' && prior.region !== slot.region)) {
+      const tint: PosedSlot['tint'] = [r, g, b, a];
+      const common = { slot: slot.slot, z: 0, page: slot.page, pma: slot.pma, blend: slot.blend, uvs: [], tint };
+      view.posedSlot = slot.kind === 'region'
+        ? { ...common, kind: 'region', region: slot.region, corners: [] }
+        : { ...common, kind: 'mesh', vertices: [], triangles: [], sequence: 0 };
+    } else {
+      const values = prior.tint;
+      if (values[0] !== r || values[1] !== g || values[2] !== b || values[3] !== a) {
+        values[0] = r; values[1] = g; values[2] = b; values[3] = a;
+      }
+    }
+  }
+  row.live = indexed;
+  const color = rgb(r, g, b), alpha = clamp01(a);
+  if (view.tint !== color) view.tint = color;
+  if (view.alpha !== alpha) view.setAlpha(alpha);
+  if (view.blendMode !== blend) view.setBlendMode(blend);
+}
+
 /** Native PosedFrame drawing. The caller owns its container, scene and assets. */
 export class PhaserRenderer {
-  private readonly textures = new Map<string, RetainedPage>();
+  private readonly textures = [new Map<HTMLImageElement, RetainedPage>(), new Map<HTMLImageElement, RetainedPage>()];
+  private readonly rows: SlotRow[] = [];
+  private readonly display: Phaser.GameObjects.GameObject[] = [];
+  private placed = false;
   private readonly views = new Map<string, SlotView>();
   private readonly submitter: FrameSubmitter;
   private readonly blendModes: Record<BlendMode, number>;
@@ -109,12 +216,12 @@ export class PhaserRenderer {
     this.retainedRuntimeFrame.liveFrameChecks = false;
   }
 
-  private pageTextureFor(slot: PosedSlot | DrawSlot): string {
-    const identity = `${slot.page}\u0000${slot.pma}`;
-    let entry = this.textures.get(identity);
+  private pageTextureFor(image: HTMLImageElement, pma: boolean): string {
+    const pages = this.textures[pma ? 1 : 0];
+    let entry = pages.get(image);
     if (!entry) {
-      entry = retainPage(this.native, this.container.scene.textures, this.assets.pageImages.get(slot.page)!, slot.pma, this);
-      this.textures.set(identity, entry);
+      entry = retainPage(this.native, this.container.scene.textures, image, pma, this);
+      pages.set(image, entry);
     }
     return entry.texture.key;
   }
@@ -140,12 +247,18 @@ export class PhaserRenderer {
   }
 
   private renderOrder(order: readonly (PosedSlot | DrawSlot)[], indexed: boolean): void {
-    const names = new Set<string>(), plans = new Map<PosedClip | DrawClip, Phaser.Math.Vector2[]>();
+    const rows = this.rows;
+    let stable = this.placed && rows.length === order.length;
+    this.placed = false;
+    for (let i = 0; stable && i < order.length; i++) stable = rows[i].name === order[i].slot;
+    const names = stable ? null : new Set<string>();
+    let plans: Map<PosedClip | DrawClip, ClipPlan> | undefined;
     // Refuse malformed data before touching the previous accepted scene.
-    for (const slot of order) {
+    for (let n = 0; n < order.length; n++) {
+      const slot = order[n];
       const detail = `PhaserRenderer: slot "${slot.slot}" on page "${slot.page}"`;
-      if (names.has(slot.slot)) throw new Error(`${detail} repeats a slot name (expected unique names)`);
-      names.add(slot.slot);
+      if (names?.has(slot.slot)) throw new Error(`${detail} repeats a slot name (expected unique names)`);
+      names?.add(slot.slot);
       if (slot.kind !== 'region' && slot.kind !== 'mesh') throw new Error(`${detail} has unsupported kind "${String((slot as {kind:unknown}).kind)}" (expected region or mesh)`);
       if (typeof slot.pma !== 'boolean') throw new Error(`${detail} has invalid pma=${String(slot.pma)} (expected boolean)`);
       const image = this.assets.pageImages.get(slot.page);
@@ -158,16 +271,29 @@ export class PhaserRenderer {
       if ((!indexed && !Array.isArray(coords)) || coordCount < 6 || coordCount % 2 !== 0 || (slot.kind === 'region' && coordCount !== 8)) throw new Error(`${detail} has invalid geometry (expected four region corners or finite mesh x/y pairs)`);
       if (coordCount / 2 > 65535) throw new Error(`${detail} has ${coordCount / 2} vertices (expected at most 65535 (maximum index 65534; 65535 is primitive restart) for native UNSIGNED_SHORT elements)`);
       assertFiniteValues(coords, coordCount, 'vertices', detail, indexed);
-      const priorView = this.views.get(slot.slot);
+      const row: SlotRow = rows[n] ??= {
+        name: slot.slot, image, immutableUV: false, immutableIndex: false, reuseUV: false, reuseIndex: false, live: false,
+      };
+      if (!stable) {
+        row.name = slot.slot;
+        row.view = this.views.get(slot.slot);
+        row.live = false;
+      }
+      row.image = image;
+      const priorView = row.view;
       const priorBuffers = priorView?.slotBuffers;
       const sameVertexCount = !this.alwaysReuploadGeometry && priorView !== undefined && priorView.vertices.length === coordCount * 2;
-      if (!sameVertexCount || !isImmutableSpan(slot.uvs, indexed) || priorBuffers?.uvs !== slot.uvs) {
+      row.reuseUV = stable && sameVertexCount && row.immutableUV && priorBuffers?.uvs === slot.uvs && isImmutableSpan(slot.uvs, indexed);
+      if (!row.reuseUV) {
         assertFiniteValues(slot.uvs, coordCount, 'uvs', detail, indexed);
+        row.immutableUV = isImmutableSpan(slot.uvs, indexed);
       }
       assertFiniteValues(slot.tint, 4, 'tint', detail, indexed);
       if (slot.dark !== undefined) assertFiniteValues(slot.dark, 3, 'dark', detail, indexed);
+      const triangles = slot.kind === 'region' ? regionTriangles : slot.triangles;
+      row.reuseIndex = stable && sameVertexCount && row.immutableIndex && priorBuffers?.triangles === triangles && isImmutableSpan(triangles, indexed);
       if (slot.kind === 'mesh') {
-        if (!sameVertexCount || !isImmutableSpan(slot.triangles, indexed) || priorBuffers?.triangles !== slot.triangles) {
+        if (!row.reuseIndex) {
           if ((!indexed && !Array.isArray(slot.triangles)) || slot.triangles.length < 3 || slot.triangles.length % 3 !== 0) throw new Error(`${detail} has invalid triangles (expected index triples)`);
           for (let i = 0; i < slot.triangles.length; i++) {
             const index = slot.triangles[i];
@@ -175,110 +301,73 @@ export class PhaserRenderer {
           }
         }
       }
+      if (!row.reuseIndex) row.immutableIndex = isImmutableSpan(triangles, indexed);
       if (!Object.hasOwn(BLEND_PHASER, slot.blend)) throw new Error(`${detail} has unsupported blend "${slot.blend}" (expected Normal, Additive, Multiply or Screen)`);
-      if (slot.clip !== undefined && !plans.has(slot.clip)) {
+      if (slot.clip !== undefined && !plans?.has(slot.clip)) {
         if (!this.native.gl.getContextAttributes()?.stencil) throw new Error(`${detail} requires stencil storage (expected WebGL stencil enabled)`);
-        plans.set(slot.clip, clipPoints(slot.clip, detail, indexed));
+        const points = clipPoints(slot.clip, detail, indexed);
+        const key = JSON.stringify([slot.clip.inverse, points.map((p) => [p.x, p.y])]);
+        (plans ??= new Map()).set(slot.clip, { points, key });
       }
     }
+    rows.length = order.length;
     this.native.renderNodes.finishBatch();
-    const previousClips = this.clips; this.clips = [];
-    const place = (view: Phaser.GameObjects.GameObject) => { if (view.parentContainer === this.container) this.container.bringToTop(view); else this.container.add(view); };
-    for (const [name, view] of this.views) if (!names.has(name)) { this.submitter.remove(view); view.destroy(); this.views.delete(name); }
-    let activeKey: string | undefined, pair: ClipPair | undefined;
-    for (const slot of order) {
-      const points = slot.clip ? plans.get(slot.clip)! : undefined;
-      const keyForClip = slot.clip ? JSON.stringify([slot.clip.inverse, points!.map((p) => [p.x, p.y])]) : undefined;
-      if (keyForClip !== activeKey) {
-        if (pair) place(pair.close);
-        activeKey = keyForClip; pair = undefined;
-        if (slot.clip) {
-          const key = keyForClip!;
-          const prior = previousClips[this.clips.length];
-          const cached = prior?.key === key ? prior : { ...createClipPair(this.container.scene, slot.clip, points!), key };
-          if (prior && cached !== prior) { prior.close.destroy(); prior.open.destroy(); }
-          pair = cached; this.clips.push(cached); place(pair.open);
-        }
-      }
-      const coords = slot.kind === 'region' ? slot.corners : slot.vertices;
-      const coordSource = numberSource(coords), coordOffset = numberOffset(coords), coordCount = numberCount(coords);
-      const key = this.pageTextureFor(slot);
-      let view = this.views.get(slot.slot);
-      if (!view) {
-        const vertices: number[] = new Array<number>(coordCount * 2);
-        for (let i = 0; i < coordCount; i += 2) {
-          const base = i * 2;
-          vertices[base] = coordSource[coordOffset + i];
-          vertices[base + 1] = -coordSource[coordOffset + i + 1];
-          vertices[base + 2] = slot.uvs[i];
-          vertices[base + 3] = slot.uvs[i + 1];
-        }
-        const triangles = slot.kind === 'region' ? [0, 1, 2, 0, 2, 3] : slot.triangles;
-        const indices: number[] = [];
-        for (let i = 0; i < triangles.length; i += 3) indices.push(triangles[i], triangles[i + 1], triangles[i + 2], 0);
-        view = new Phaser.GameObjects.Mesh2D(this.container.scene, 0, 0, key, vertices, indices, true) as SlotView;
-        view.setName(slot.slot).setOrigin(0, 0);
-        if (slot.kind === 'region') view.buildOrderedIndices(2, true);
-        view.vertexRoundMode = 'off'; view.setRenderNodeRole('Submitter', this.submitter);
-        this.views.set(slot.slot, view);
-      } else {
-        if (view.texture.key !== key) view.setTexture(key);
-        const uvChanged = view.slotBuffers?.uvs !== slot.uvs;
-        if (view.vertices.length !== coordCount * 2) {
-          const vertices: number[] = new Array<number>(coordCount * 2);
-          for (let i = 0; i < coordCount; i += 2) {
-            const base = i * 2;
-            vertices[base] = coordSource[coordOffset + i];
-            vertices[base + 1] = -coordSource[coordOffset + i + 1];
-            vertices[base + 2] = slot.uvs[i];
-            vertices[base + 3] = slot.uvs[i + 1];
-          }
-          view.vertices = vertices;
-        } else {
-          const vertices = view.vertices;
-          for (let i = 0; i < coordCount; i += 2) {
-            const base = i * 2;
-            vertices[base] = coordSource[coordOffset + i];
-            vertices[base + 1] = -coordSource[coordOffset + i + 1];
-            if (uvChanged) {
-              vertices[base + 2] = slot.uvs[i];
-              vertices[base + 3] = slot.uvs[i + 1];
-            }
-          }
-        }
-        const triangles = slot.kind === 'region' ? [0, 1, 2, 0, 2, 3] : slot.triangles;
-        if (view.slotBuffers?.triangles !== triangles) {
-          const indices: number[] = [];
-          for (let i = 0; i < triangles.length; i += 3) indices.push(triangles[i], triangles[i + 1], triangles[i + 2], 0);
-          view.indices = indices;
-        }
-      }
-      const tintSource = numberSource(slot.tint), tintOffset = numberOffset(slot.tint);
-      const tintTuple: [number, number, number, number] = [
-        tintSource[tintOffset + 0],
-        tintSource[tintOffset + 1],
-        tintSource[tintOffset + 2],
-        tintSource[tintOffset + 3],
-      ];
-      view.slotLight = [tintTuple[0], tintTuple[1], tintTuple[2]];
-      view.slotDark = slot.dark ? [slot.dark[0], slot.dark[1], slot.dark[2]] : [0, 0, 0];
-      if (!indexed) {
-        view.posedSlot = slot as PosedSlot;
-      } else {
-        const prior = view.posedSlot as Partial<PosedSlot> | undefined;
-        if (!prior || prior.slot !== slot.slot || prior.page !== slot.page || prior.pma !== slot.pma || prior.kind !== slot.kind || prior.blend !== slot.blend) {
-          view.posedSlot = (slot.kind === 'region'
-            ? { kind: 'region', slot: slot.slot, z: 0, page: slot.page, region: slot.region, pma: slot.pma, blend: slot.blend, corners: [], uvs: [], tint: tintTuple }
-            : { kind: 'mesh', slot: slot.slot, z: 0, page: slot.page, pma: slot.pma, blend: slot.blend, vertices: [], uvs: [], triangles: [], sequence: 0, tint: tintTuple }) as PosedSlot;
-        }
-      }
-      this.submitter.syncBuffers(view, slot);
-      const tint = tintToPhaser(tintTuple); view.tint = tint.color;
-      view.setAlpha(tint.alpha).setBlendMode(this.blendModes[slot.blend] as Phaser.BlendModes);
-      if (view.parentContainer === this.container) this.container.bringToTop(view); else this.container.add(view);
+    if (names) for (const [name, view] of this.views) {
+      if (names.has(name)) continue;
+      this.submitter.remove(view); view.destroy(); this.views.delete(name);
     }
-    if (pair) place(pair.close);
-    for (const stale of previousClips.slice(this.clips.length)) { stale.close.destroy(); stale.open.destroy(); }
+    const display = this.display;
+    let length = 0, clipCount = 0;
+    let pair: (ClipPair & { key: string }) | undefined;
+    for (let i = 0; i < order.length; i++) {
+      const slot = order[i], row = rows[i];
+      const plan = slot.clip ? plans!.get(slot.clip) : undefined;
+      if (plan?.key !== pair?.key) {
+        if (pair) display[length++] = pair.close;
+        pair = undefined;
+        if (plan) {
+          const prior = this.clips[clipCount];
+          if (prior?.key === plan.key) pair = prior;
+          else {
+            pair = { ...createClipPair(this.container.scene, slot.clip!, plan.points), key: plan.key };
+            if (prior) { prior.close.destroy(); prior.open.destroy(); }
+            this.clips[clipCount] = pair;
+          }
+          clipCount++;
+          display[length++] = pair.open;
+        }
+      }
+      const key = this.pageTextureFor(row.image, slot.pma);
+      let view = row.view;
+      if (!view) {
+        view = new Phaser.GameObjects.Mesh2D(this.container.scene, 0, 0, key, [], [], true) as SlotView;
+        view.setName(slot.slot).setOrigin(0, 0);
+        view.vertexRoundMode = 'off'; view.setRenderNodeRole('Submitter', this.submitter);
+        view.slotLight = [1, 1, 1]; view.slotDark = [0, 0, 0];
+        row.view = view;
+        this.views.set(slot.slot, view);
+      } else if (view.texture.key !== key) view.setTexture(key);
+      updateView(view, slot, row, indexed, this.submitter, this.blendModes[slot.blend] as Phaser.BlendModes);
+      display[length++] = view;
+    }
+    if (pair) display[length++] = pair.close;
+    display.length = length;
+    while (this.clips.length > clipCount) {
+      const stale = this.clips.pop()!;
+      stale.close.destroy(); stale.open.destroy();
+    }
+    // Compare the complete native suffix, including stencil open/close pairs.
+    const list = this.container.list, start = list.length - length;
+    for (let i = 0; i < length; i++) {
+      if (list[start + i] === display[i] && display[i].parentContainer === this.container) continue;
+      for (let j = 0; j < length; j++) {
+        const child = display[j];
+        if (child.parentContainer === this.container) this.container.bringToTop(child);
+        else this.container.add(child);
+      }
+      break;
+    }
+    this.placed = true;
   }
 
   dispose(): void {
@@ -287,8 +376,12 @@ export class PhaserRenderer {
     for (const pair of this.clips) { pair.close.destroy(); pair.open.destroy(); } this.clips = [];
     for (const view of this.views.values()) { this.submitter.remove(view); view.destroy(); } this.views.clear();
     this.submitter.dispose();
-    for (const entry of new Set(this.textures.values())) releasePage(this.native, this.container.scene.textures, entry, this);
-    this.textures.clear(); this.accepted = null; this.disposed = true;
+    for (const pages of this.textures) {
+      for (const entry of pages.values()) releasePage(this.native, this.container.scene.textures, entry, this);
+      pages.clear();
+    }
+    this.rows.length = this.display.length = 0;
+    this.hasRetained = false; this.accepted = null; this.disposed = true;
   }
 }
 
