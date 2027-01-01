@@ -192,13 +192,10 @@ export class RendererTextures {
   }
 
   pageTextureFor(pageImage: HTMLImageElement, pageName: string, pma: boolean): Texture {
-    const key = `${pageName}\u0000${pma ? '1' : '0'}`;
-    let texture = this.pageTextures.get(key);
-    if (texture) {
-      this.sourceFor(pageImage, pma);
-      return texture;
-    }
     const source = this.sourceFor(pageImage, pma);
+    const key = `${source.uid}:${pageName}\u0000${pma ? '1' : '0'}`;
+    let texture = this.pageTextures.get(key);
+    if (texture && !texture.destroyed) return texture;
     texture = new Texture({ source });
     this.pageTextures.set(key, texture);
     return texture;
@@ -212,14 +209,10 @@ export class RendererTextures {
   ): Texture {
     const blU = slot.uvs[0], blV = slot.uvs[1], ulU = slot.uvs[2], ulV = slot.uvs[3];
     const urU = slot.uvs[4], urV = slot.uvs[5], brU = slot.uvs[6], brV = slot.uvs[7];
-    const key = `${slot.page}\u0000${slot.pma ? '1' : '0'}\u0000${blU},${blV},${ulU},${ulV},${urU},${urV},${brU},${brV}`;
-    let texture = this.regionTextures.get(key);
-    if (texture) {
-      this.sourceFor(pageImage, slot.pma);
-      return texture;
-    }
-
     const source = this.sourceFor(pageImage, slot.pma);
+    const key = `${source.uid}:${slot.page}\u0000${slot.pma ? '1' : '0'}\u0000${blU},${blV},${ulU},${ulV},${urU},${urV},${brU},${brV}`;
+    let texture = this.regionTextures.get(key);
+    if (texture && !texture.destroyed) return texture;
     const u1 = Math.min(blU, ulU, urU, brU);
     const u2 = Math.max(blU, ulU, urU, brU);
     const v1 = Math.min(blV, ulV, urV, brV);
