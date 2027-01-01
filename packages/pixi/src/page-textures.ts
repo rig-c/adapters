@@ -159,6 +159,16 @@ export class RendererTextures {
     this.retainedPages.clear();
   }
 
+  private dropViews(source: ImageSource): void {
+    for (const views of [this.regionTextures, this.pageTextures]) {
+      for (const [key, texture] of views) {
+        if (!texture.destroyed && texture.source !== source) continue;
+        views.delete(key);
+        if (!texture.destroyed) texture.destroy(false);
+      }
+    }
+  }
+
   sourceFor(pageImage: HTMLImageElement, pma: boolean): ImageSource {
     const desiredAlphaMode = pma ? 'premultiplied-alpha' : 'premultiply-alpha-on-upload';
     let entry = sharedPageSources.get(pageImage);
@@ -170,13 +180,20 @@ export class RendererTextures {
         addressMode: 'clamp-to-edge',
         autoGenerateMipmaps: false,
       });
+      // Holders retain the image, even if its previous GPU source was
+      // destroyed. An ordinary unload keeps both the source and its views.
+      const previous = entry;
       entry = {
         source,
         pma,
-        holders: new Set<RendererTextures>(),
+        holders: previous?.holders ?? new Set<RendererTextures>(),
       };
       sharedPageSources.set(pageImage, entry);
       livePageSources.add(source);
+      if (previous) {
+        livePageSources.delete(previous.source);
+        for (const holder of previous.holders) holder.dropViews(previous.source);
+      }
     } else if (entry.pma !== pma) {
       entry.pma = pma;
       entry.source.alphaMode = desiredAlphaMode;

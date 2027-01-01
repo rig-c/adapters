@@ -1,4 +1,4 @@
-import { retainPage, releasePage, type RetainedPage } from './pages.ts';
+import { getPhaserPageTexture, retainPage, releasePage, type RetainedPage } from './pages.ts';
 import {
   clamp01,
   type DrawClip,
@@ -110,7 +110,10 @@ function assertFiniteValues(values: DrawNumbers, expectedLength: number, field: 
 
 interface SlotRow {
   name: string;
+  page: string;
+  detail: string;
   image: HTMLImageElement;
+  pageKey?: string;
   view?: SlotView;
   immutableUV: boolean;
   immutableIndex: boolean;
@@ -119,7 +122,18 @@ interface SlotRow {
   live: boolean;
 }
 
-interface ClipPlan { key: string; points: Phaser.Math.Vector2[] }
+interface ClipPlan { inverse: boolean; points: Phaser.Math.Vector2[] }
+
+// Compare the validated screen polygon, including any hull conversion. The
+// original clip can change in place even while multiple slots share it.
+function sameClip(a?: ClipPlan, b?: ClipPlan): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.inverse !== b.inverse || a.points.length !== b.points.length) return false;
+  for (let i = 0; i < a.points.length; i++) {
+    if (a.points[i].x !== b.points[i].x || a.points[i].y !== b.points[i].y) return false;
+  }
+  return true;
+}
 
 function updateView(view: SlotView, slot: DrawSlot | PosedSlot, row: SlotRow, indexed: boolean,
   submitter: FrameSubmitter, blend: Phaser.BlendModes): void {
@@ -128,16 +142,10 @@ function updateView(view: SlotView, slot: DrawSlot | PosedSlot, row: SlotRow, in
   const vertices = view.vertices;
   let uvChanged = vertices.length !== count * 2;
   if (uvChanged) vertices.length = count * 2;
-  if (source instanceof Float64Array) {
-    for (let i = offset, out = 0; i < offset + count; i += 2, out += 4) {
-      vertices[out] = source[i];
-      vertices[out + 1] = -source[i + 1];
-    }
-  } else {
-    for (let i = 0; i < count; i += 2) {
-      vertices[i * 2] = source[offset + i];
-      vertices[i * 2 + 1] = -source[offset + i + 1];
-    }
+  for (let i = offset, out = 0; i < offset + count; i += 2, out += 4) {
+    const x = source[i], y = -source[i + 1];
+    if (vertices[out] !== x) vertices[out] = x;
+    if (vertices[out + 1] !== y) vertices[out + 1] = y;
   }
 
   // Mutable arrays can change in place. Compare with the owned native view
@@ -222,9 +230,9 @@ export class PhaserRenderer {
   private readonly manager: Phaser.Textures.TextureManager;
   private readonly world = new Phaser.GameObjects.Components.TransformMatrix();
   private readonly parent = new Phaser.GameObjects.Components.TransformMatrix();
-  private readonly liveViews = new LiveDrawViews('PhaserRenderer');
-  private readonly retainedRuntimeFrame = new RetainedRuntimeFrame('PhaserRenderer');
-  private clips: Array<ClipPair & { key: string }> = [];
+  private liveViews: LiveDrawViews | null = null;
+  private retainedRuntimeFrame: RetainedRuntimeFrame | null = null;
+  private clips: Array<ClipPair & { plan: ClipPlan }> = [];
   private rendering = false;
   private disposed = false;
   private accepted: PosedFrame | null = null;
@@ -232,7 +240,7 @@ export class PhaserRenderer {
   get drawnFrame(): PosedFrame | null {
     if (this.disposed) return null;
     if (this.accepted) return this.accepted;
-    if (!this.hasRetained) return null;
+    if (!this.hasRetained || !this.retainedRuntimeFrame) return null;
     this.accepted = this.retainedRuntimeFrame.snapshot();
     return this.accepted;
   }
@@ -247,7 +255,6 @@ export class PhaserRenderer {
     this.manager = container.scene.textures;
     this.blendModes = blendModesFor(native);
     this.submitter = new FrameSubmitter(native);
-    this.retainedRuntimeFrame.liveFrameChecks = false;
   }
 
   private pageTextureFor(image: HTMLImageElement, pma: boolean): string {
@@ -264,6 +271,7 @@ export class PhaserRenderer {
     if (this.disposed) throw new Error('PhaserRenderer: render called after dispose (expected a live renderer)');
     if (this.rendering) throw new Error('PhaserRenderer: render already in progress (expected the previous render to finish)');
     if (this.container.isDestroyed || !this.container.scene) throw new Error('PhaserRenderer: destroyed container (expected a live scene container)');
+    if (this.native.contextLost) return;
     if (!frame || typeof frame !== 'object') throw new Error('PhaserRenderer: invalid frame.order (expected PosedFrame array)');
     const posed = 'order' in frame;
     this.rendering = true;
@@ -275,12 +283,18 @@ export class PhaserRenderer {
         this.hasRetained = false;
         return;
       }
+      this.liveViews ??= new LiveDrawViews('PhaserRenderer');
       this.renderOrder(this.liveViews.read(frame), true);
+      if (this.disposed) return;
+      if (!this.retainedRuntimeFrame) {
+        this.retainedRuntimeFrame = new RetainedRuntimeFrame('PhaserRenderer');
+        this.retainedRuntimeFrame.liveFrameChecks = false;
+      }
       this.retainedRuntimeFrame.capture(frame);
       this.accepted = null;
       this.hasRetained = true;
     } finally {
-      if (!posed) this.liveViews.release();
+      if (!posed) this.liveViews?.release();
       this.rendering = false;
       if (this.disposed) this.releaseResources();
     }
@@ -308,7 +322,10 @@ export class PhaserRenderer {
     // Refuse malformed data before touching the previous accepted scene.
     for (let n = 0; n < order.length; n++) {
       const slot = order[n];
-      const detail = `PhaserRenderer: slot "${describe(slot.slot)}" on page "${describe(slot.page)}"`;
+      const previous = rows[n];
+      const sameKeys = previous && previous.name === slot.slot && previous.page === slot.page;
+      const detail = sameKeys ? previous.detail
+        : `PhaserRenderer: slot "${describe(slot.slot)}" on page "${describe(slot.page)}"`;
       if (slot.kind !== 'region' && slot.kind !== 'mesh') throw new Error(`${detail} has unsupported kind "${describe((slot as {kind:unknown}).kind)}" (expected region or mesh)`);
       if (!indexed) checkSlotFields(slot, detail);
       if (names?.has(slot.slot)) throw new Error(`${detail} repeats a slot name (expected unique names)`);
@@ -326,14 +343,24 @@ export class PhaserRenderer {
       if (coordCount / 2 > 65535) throw new Error(`${detail} has ${coordCount / 2} vertices (expected at most 65535 (maximum index 65534; 65535 is primitive restart) for native UNSIGNED_SHORT elements)`);
       assertFiniteValues(coords, coordCount, 'vertices', detail, indexed);
       const row: SlotRow = rows[n] ??= {
-        name: slot.slot, image, immutableUV: false, immutableIndex: false, reuseUV: false, reuseIndex: false, live: false,
+        name: slot.slot, page: slot.page, detail, image,
+        immutableUV: false, immutableIndex: false, reuseUV: false, reuseIndex: false, live: false,
       };
       if (!stable) {
         row.name = slot.slot;
         row.view = this.views.get(slot.slot);
         row.live = false;
       }
-      row.image = image;
+      if (!sameKeys) { row.detail = detail; row.page = slot.page; }
+      if (row.image !== image) row.image = image;
+      // A retained page can outlive its native backing. Check the current
+      // wrapper before committing any view, including on a sibling's first use.
+      const owned = this.textures[slot.pma ? 1 : 0].get(image);
+      const texture = owned?.texture ?? getPhaserPageTexture(this.native, image, slot.pma);
+      if (texture && !texture.source?.[0]?.glTexture?.webGLTexture) {
+        throw new Error(`${detail} has no native texture backing (expected an uploaded WebGL page)`);
+      }
+      row.pageKey = owned?.texture.key;
       const priorView = row.view;
       const priorBuffers = priorView?.slotBuffers;
       const sameVertexCount = !this.alwaysReuploadGeometry && priorView !== undefined && priorView.vertices.length === coordCount * 2;
@@ -370,8 +397,7 @@ export class PhaserRenderer {
         }
         if (!this.native.gl.getContextAttributes()?.stencil) throw new Error(`${detail} requires stencil storage (expected WebGL stencil enabled)`);
         const points = clipPoints(slot.clip, detail, indexed);
-        const key = JSON.stringify([slot.clip.inverse, points.map((p) => [p.x, p.y])]);
-        (plans ??= new Map()).set(slot.clip, { points, key });
+        (plans ??= new Map()).set(slot.clip, { points, inverse: slot.clip.inverse });
       }
     }
     rows.length = order.length;
@@ -382,18 +408,19 @@ export class PhaserRenderer {
     }
     const display = this.display;
     let length = 0, clipCount = 0;
-    let pair: (ClipPair & { key: string }) | undefined;
+    let pair: (ClipPair & { plan: ClipPlan }) | undefined;
+    let previousPlan: ClipPlan | undefined;
     for (let i = 0; i < order.length; i++) {
       const slot = order[i], row = rows[i];
       const plan = slot.clip ? plans!.get(slot.clip) : undefined;
-      if (plan?.key !== pair?.key) {
+      if (!sameClip(plan, previousPlan)) {
         if (pair) display[length++] = pair.close;
         pair = undefined;
         if (plan) {
           const prior = this.clips[clipCount];
-          if (prior?.key === plan.key) pair = prior;
+          if (prior && sameClip(prior.plan, plan)) pair = prior;
           else {
-            pair = { ...createClipPair(this.container.scene, slot.clip!, plan.points), key: plan.key };
+            pair = { ...createClipPair(this.container.scene, slot.clip!, plan.points), plan };
             if (prior) { prior.close.destroy(); prior.open.destroy(); }
             this.clips[clipCount] = pair;
           }
@@ -401,7 +428,8 @@ export class PhaserRenderer {
           display[length++] = pair.open;
         }
       }
-      const key = this.pageTextureFor(row.image, slot.pma);
+      previousPlan = plan;
+      const key = row.pageKey ?? this.pageTextureFor(row.image, slot.pma);
       let view = row.view;
       if (!view) {
         view = new Phaser.GameObjects.Mesh2D(this.container.scene, 0, 0, key, [], [], true) as SlotView;
@@ -444,6 +472,8 @@ export class PhaserRenderer {
 
   private releaseResources(): void {
     this.hasRetained = false; this.accepted = null;
+    this.liveViews = null;
+    this.retainedRuntimeFrame = null;
     this.native.renderNodes.finishBatch();
     for (const pair of this.clips) { pair.close.destroy(); pair.open.destroy(); } this.clips = [];
     for (const view of this.views.values()) { this.submitter.remove(view); view.destroy(); } this.views.clear();

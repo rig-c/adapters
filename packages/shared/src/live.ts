@@ -133,6 +133,9 @@ export class LiveDrawViews {
         row = { slot, points, tint: tintSpan, identity: 0, cert: null };
         this.rows[i] = row;
       }
+      // A later attachment getter may throw. Include this row in release()
+      // before storing the first borrowed reference.
+      if (i >= this.activeCount) this.activeCount = i + 1;
       row.points.source = vertices;
       row.tint.source = tint;
       const slot = row.slot;
@@ -150,7 +153,6 @@ export class LiveDrawViews {
       slot.uvs = a.uvs; slot.dark = a.dark ?? undefined; slot.clip = a.clip ?? undefined;
       if (slot.kind === 'mesh') slot.triangles = a.triangles;
       this.order[i] = slot;
-      if (i >= this.activeCount) this.activeCount = i + 1;
     }
     leaseGeneration(frame, owner, generation);
     this.order.length = count;
@@ -205,6 +207,7 @@ function templateFromAttachment(a: LiveAttachment): PosedSlot {
 }
 
 interface Template { slot: PosedSlot; uv: number; indices: number }
+interface PendingSeed { attachment: LiveAttachment | null; key: string; index: number; template: Template }
 
 interface SavedRow {
   template: PosedSlot; offset: number; count: number; tintOffset: number;
@@ -225,6 +228,15 @@ function savedNumbers(source: LiveNumbers, offset = 0, count = source.length): n
   const result = new Array<number>(count);
   for (let i = 0; i < count; i++) result[i] = source[offset + i];
   return result;
+}
+
+// Play shares static geometry by identity. Freeze only our detached copy,
+// and reuse each buffer independently when its sibling changes.
+function savedGeometry(source: LiveNumbers, token: number, previous?: number, copy?: number[]): number[] {
+  if (token && token === previous && copy) return copy;
+  const values = savedNumbers(source);
+  if (token) Object.freeze(values);
+  return values;
 }
 
 /** Exact last-drawn values, independent of later direct RigPlayer mutations. */
@@ -250,6 +262,11 @@ export class RetainedRuntimeFrame {
   private retained: PosedFrame | null = null;
 
   constructor(private readonly owner = 'PixiRig') {}
+
+  private cacheByName(key: string, template: Template, capacity: number): void {
+    if (this.checkedTemplates.size >= capacity) this.checkedTemplates.clear();
+    this.checkedTemplates.set(key, template);
+  }
 
   capture(frame: LiveFrame, seed?: () => PosedFrame): void {
     const generation = leaseGeneration(frame, this.owner);
@@ -308,14 +325,18 @@ export class RetainedRuntimeFrame {
     if (nextTint.length !== tint.length) nextTint = new Float64Array(tint.length);
     copyNumbers(nextVertices, vertices);
     copyNumbers(nextTint, tint);
+    const capacity = Math.max(64, attachments.length * 2);
+    let pendingSeeds: PendingSeed[] | undefined;
     for (let i = 0; i < count; i++) {
       const idx = drawOrder[i];
       const a = attachments[idx];
       // Frozen production metadata avoids key construction. Checked leases
       // wrap metadata anew, so keep a bounded fallback for seed-only fields.
-      let cached = this.templates.get(a);
+      const previous = this.templates.get(a);
+      let cached = previous;
       const key = cached ? undefined : identity(a);
       if (key !== undefined) cached = this.checkedTemplates.get(key);
+      const needsSeed = !cached && seed !== undefined;
       const uv = spanToken(a.uvs);
       const indices = a.kind === 'mesh' ? spanToken(a.triangles) : -1;
       // Tokens retain no lease references. Mutable geometry always detaches.
@@ -332,22 +353,26 @@ export class RetainedRuntimeFrame {
           }
         }
         slot ??= templateFromAttachment(a);
-        const uvs = savedNumbers(a.uvs);
-        slot = slot.kind === 'mesh' ? { ...slot, uvs, triangles: savedNumbers(a.triangles) } : { ...slot, uvs };
+        const uvs = savedGeometry(a.uvs, uv, cached?.uv, slot.uvs);
+        slot = slot.kind === 'mesh'
+          ? { ...slot, uvs, triangles: savedGeometry(a.triangles, indices, cached?.indices, slot.triangles) }
+          : { ...slot, uvs };
         cached = { slot, uv, indices };
-        if (key !== undefined) {
-          if (this.checkedTemplates.size >= Math.max(64, attachments.length * 2)) this.checkedTemplates.clear();
-          this.checkedTemplates.set(key, cached);
-        }
+        if (key !== undefined && !needsSeed) this.cacheByName(key, cached, capacity);
       }
-      if (frozenData(a)) this.templates.set(a, cached);
       const template = cached.slot;
-      if (certTable !== null && idx >= 0 && idx < certTable.length && certTable[idx]?.plainNullDarkClip) {
-        if (!slotsTable) {
-          slotsTable = new Array<PosedSlot | undefined>(attachments.length).fill(undefined);
-          this.fastTemplates.set(attachments, slotsTable);
-        }
-        slotsTable[idx] = template;
+      const certified = certTable?.[idx]?.plainNullDarkClip;
+      if (certified && !slotsTable) {
+        slotsTable = new Array<PosedSlot | undefined>(attachments.length).fill(undefined);
+        this.fastTemplates.set(attachments, slotsTable);
+      }
+      // Only a cold seed needs staging. A refused later row or expired lease
+      // must not seed z/sequence for a future draw via any of the three caches.
+      if (needsSeed) {
+        (pendingSeeds ??= []).push({ attachment: frozenData(a) ? a : null, key: key!, index: certified ? idx : -1, template: cached });
+      } else {
+        if (previous !== cached && frozenData(a)) this.templates.set(a, cached);
+        if (certified) slotsTable![idx] = template;
       }
       let row = rows[i];
       if (!row) {
@@ -375,6 +400,11 @@ export class RetainedRuntimeFrame {
       }
     }
     leaseGeneration(frame, this.owner, generation);
+    if (pendingSeeds) for (const { attachment, key, index, template } of pendingSeeds) {
+      this.cacheByName(key, template, capacity);
+      if (attachment) this.templates.set(attachment, template);
+      if (index >= 0) slotsTable![index] = template.slot;
+    }
     if (preserve) {
       this.pendingRows = this.rows;
       this.pendingVertices = this.vertices;
