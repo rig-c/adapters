@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync,
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from '@playwright/test';
-import { createServer } from 'vite';
+import { createSmokeServer, listenSmokeServer } from './install-smoke-server.mjs';
 import { packListing, publishable, root, run } from './workspaces.mjs';
 
 const SPEC_PATTERN = /^(@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9._-]+)@((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
@@ -130,20 +130,33 @@ export async function runInstallSmoke(argv = process.argv.slice(2)) {
       cpSync(join(root, 'public/rigs/walk'), join(consumer, 'public/rigs/walk'), { recursive: true });
       cpSync(join(pkg.dir, 'smoke.ts'), join(consumer, 'smoke.ts'));
       let exportsMap = pkg.exports;
+      let peerDependencies = pkg.peerDependencies;
       let declaration;
       if (spec) {
         const installed = readInstalledMetadata(consumer, pkg.name, version);
         exportsMap = installed.installedPkg.exports ?? {};
+        peerDependencies = installed.installedPkg.peerDependencies;
         declaration = installed.declaration;
       } else {
         declaration = readFileSync(join(pkg.dir, 'dist/index.d.ts'), 'utf8');
       }
       const runtimeKeys = Object.keys(exportsMap).filter((key) => !key.includes('*'));
       assert(runtimeKeys.length > 0, `INSTALL_EXPORTS: ${pkg.name} exposes no runtime entries`);
-      const namespaces = runtimeKeys.map((key, i) => `import * as api${i} from ${JSON.stringify(key === '.' ? pkg.name : pkg.name + key.slice(1))};`).join('\n');
+      const entries = runtimeKeys.map(key => key === '.' ? pkg.name : pkg.name + key.slice(1));
+      const namespaces = entries.map((entry, i) => `import * as api${i} from ${JSON.stringify(entry)};`).join('\n');
       // Compare every runtime name with the built entry, not a second hand-kept list.
-      writeFileSync(join(consumer, 'main.ts'), `${namespaces}\nimport { loadModel } from '@rig-c/play';\nimport { smoke } from './smoke.ts';\nconst namespaces = [${runtimeKeys.map((_, i) => `api${i}`).join(',')}];\nwindow.smokeResult = (async () => { const exported = namespaces.map((api) => Object.keys(api).sort()); if (exported.some((names) => names.length === 0)) throw new Error('INSTALL_EXPORTS: empty public entry'); const assets = await loadModel({ modelUrl: '/rigs/walk/skeleton.model.json' }); const pixels = await smoke(assets); return { exported, pixels }; })().catch((error) => ({ error: String(error) }));\n`);
-      writeFileSync(join(consumer, 'index.html'), '<!doctype html><script type="module" src="/main.ts"></script>');
+      writeFileSync(join(consumer, 'main.ts'), `${namespaces}
+import { loadModel } from '@rig-c/play';
+import { smoke } from './smoke.ts';
+const namespaces = [${entries.map((_, i) => `api${i}`).join(',')}];
+export async function runSmoke() {
+  const exported = namespaces.map(api => Object.keys(api).sort());
+  if (exported.some(names => names.length === 0)) throw new Error('INSTALL_EXPORTS: empty public entry');
+  const assets = await loadModel({ modelUrl: '/rigs/walk/skeleton.model.json' });
+  const pixels = await smoke(assets);
+  return { exported, pixels };
+}
+`);
       // Type-only import all declared names: use the shipped declaration's own AST.
       const ts = await import('typescript-api');
       const ast = ts.createSourceFile('index.d.ts', declaration, ts.ScriptTarget.Latest, true);
@@ -155,17 +168,41 @@ export async function runInstallSmoke(argv = process.argv.slice(2)) {
       // Referencing all imports is sufficient to force their resolution, including type-only exports.
       writeFileSync(join(consumer, 'type-smoke.ts'), `import type { ${names.join(', ')} } from '${pkg.name}';\n`);
       run('bun', [join(root, 'node_modules/typescript/bin/tsc'), '--noEmit', '--strict', '--skipLibCheck', '--target', 'ES2022', '--module', 'ESNext', '--moduleResolution', 'bundler', '--lib', 'ES2022,DOM', 'type-smoke.ts'], { cwd: consumer });
-      server = await createServer({ configFile: false, root: consumer, server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
-      await server.listen();
-      const address = server.httpServer.address();
+      const label = spec ?? pkg.name;
+      server = await createSmokeServer(consumer, [...entries, ...Object.keys(peerDependencies ?? {})]);
+      const address = await listenSmokeServer(server);
+      const origin = `http://127.0.0.1:${address.port}`;
       browser = await chromium.launch({ args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
       const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${address.port}`);
-      await page.waitForFunction(() => window.smokeResult !== undefined);
+      const pending = new Set();
+      page.on('request', request => pending.add(request));
+      page.on('requestfinished', request => pending.delete(request));
+      page.on('requestfailed', request => {
+        pending.delete(request);
+        console.error(`INSTALL_REQUEST: ${label} ${request.url()} ${request.failure()?.errorText}`);
+      });
+      page.on('pageerror', error => console.error(`INSTALL_PAGE: ${label} ${error.message}`));
+      let stage = 'document load';
+      try {
+        const response = await page.goto(`${origin}/smoke.html`);
+        assert(response?.ok(), `HTTP ${response?.status()}`);
+        stage = 'consumer import and render';
+        await page.evaluate(entry => {
+          import(entry).then(module => module.runSmoke()).then(
+            result => { window.smokeResult = result; },
+            error => { window.smokeResult = { error: String(error) }; },
+          );
+        }, `${origin}/main.ts`);
+        // Wait for the settled result. Waiting for a promise to exist would
+        // leave the subsequent evaluate unbounded if the scene never starts.
+        await page.waitForFunction(() => window.smokeResult !== undefined);
+      } catch (error) {
+        const urls = [...pending].map(request => request.url());
+        throw new Error(`INSTALL_SMOKE: ${label} ${stage} failed, pending=${JSON.stringify(urls)}: ${error.message}`, { cause: error });
+      }
       const result = await page.evaluate(() => window.smokeResult);
-      assert(!result.error, result.error);
+      assert(!result.error, `INSTALL_SMOKE: ${label} ${result.error}`);
       assert(result.pixels > 0);
-      const label = spec ?? pkg.name;
       console.log(`[bar3:installed-smoke] ${label}: entries=${runtimeKeys.join(',')}, runtime exports=${JSON.stringify(result.exported)}, declared names=${names.length}, walk@0.5s pixels=${result.pixels}; PASS`);
     } finally {
       if (browser) await browser.close();
