@@ -68,30 +68,13 @@ export async function prepareBenchmarkStage(
   const { renderer } = context;
   const placement = SKELETON_PLACEMENT[skeleton];
   const grid = computePlacementGrid(skeleton, instances);
-  const stage = new Container();
-
   const assets = await getCachedRigPlayModel(skeleton, baseUrl, arm);
   const rigs: PixiRig[] = [];
   const posedFrames: PosedFrame[] = new Array<PosedFrame>(grid.length);
   const liveFrames: LiveFrame[] = new Array<LiveFrame>(grid.length);
   const StageRig = rigConstructor(arm);
   const snapshotOnly = options.snapshotOnly || typeof StageRig.prototype.renderFrame !== 'function';
-  for (let i = 0; i < grid.length; i++) {
-    const slot = grid[i];
-    const rig = createRigInstance(
-      assets,
-      placement.animation,
-      slot.x,
-      slot.y,
-      slot.scale,
-      slot.phase,
-      false,
-      arm,
-    );
-    rigs.push(rig);
-    posedFrames[i] = rig.drawnFrame();
-    stage.addChild(rig);
-  }
+  const stage = new Container();
   const resetPhase = (): void => {
     for (let i = 0; i < rigs.length; i++) {
       const r = rigs[i];
@@ -153,7 +136,29 @@ export async function prepareBenchmarkStage(
       stage.destroy({ children: true });
     },
   };
-  return warmAndStore(prepared, context);
+  // The registry owns the stage only after warmAndStore succeeds.
+  try {
+    for (let i = 0; i < grid.length; i++) {
+      const slot = grid[i];
+      const rig = createRigInstance(
+        assets,
+        placement.animation,
+        slot.x,
+        slot.y,
+        slot.scale,
+        slot.phase,
+        false,
+        arm,
+      );
+      rigs.push(rig);
+      posedFrames[i] = rig.drawnFrame();
+      stage.addChild(rig);
+    }
+    return warmAndStore(prepared, context);
+  } catch (error) {
+    prepared.dispose();
+    throw error;
+  }
 }
 
 export async function runPreparedFrames(
@@ -271,6 +276,31 @@ export async function runInterleavedArmBatch(
   });
 }
 
+// Validate and copy both arms before releasing a caller's prepared stage.
+function validatePair(
+  code: 'BENCH_SAME_FRAME' | 'BENCH_ISOLATED',
+  skeleton: BenchSkeleton, arms: [BenchArm, BenchArm], instances: number,
+  warmupFrames: number, measuredFrames: number,
+): [BenchArm, BenchArm] {
+  if (typeof skeleton !== 'string' || !Object.hasOwn(SKELETON_PLACEMENT, skeleton)) {
+    throw new Error(`${code}: skeleton found ${String(skeleton)}, expected spineboy or raptor`);
+  }
+  if (!Array.isArray(arms) || arms.length !== 2 || !Object.hasOwn(arms, 0) || !Object.hasOwn(arms, 1)) {
+    const found = Array.isArray(arms) ? `array of length ${arms.length} with missing or extra entries` : String(arms);
+    throw new Error(`${code}: expected two distinct known arms, found ${found}`);
+  }
+  const pair: [BenchArm, BenchArm] = [arms[0], arms[1]];
+  if (pair[0] === pair[1] || !pair.every(a => ['spine-pixi-v8', 'rig-c-pixi', 'rig-c-pixi-compare'].includes(a))) {
+    throw new Error(`${code}: expected two distinct known arms, found ${String(pair[0])}, ${String(pair[1])}`);
+  }
+  for (const [name, value, minimum] of [['instances', instances, 1], ['warmupFrames', warmupFrames, 0], ['measuredFrames', measuredFrames, 1]] as const) {
+    if (!Number.isSafeInteger(value) || value < minimum) {
+      throw new Error(`${code}: ${name} found ${String(value)}, needed safe integer >= ${minimum}`);
+    }
+  }
+  return pair;
+}
+
 // This protocol shares one completion boundary. Arm samples are CPU submission,
 // never a partition of the blocking whole-frame completion time.
 export async function runSameFramePair(
@@ -279,23 +309,20 @@ export async function runSameFramePair(
   instances: number,
   options: { warmupFrames?: number; measuredFrames?: number; busyArm?: BenchArm; busyMs?: number } = {},
 ) {
-  const warmup = options.warmupFrames ?? 60;
-  const count = options.measuredFrames ?? 76;
-  if (arms[0] === arms[1] || !arms.every(a => ['spine-pixi-v8', 'rig-c-pixi', 'rig-c-pixi-compare'].includes(a))) {
-    throw new Error(`BENCH_SAME_FRAME: expected two distinct known arms, found ${arms}`);
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new Error(`BENCH_SAME_FRAME: expected an options object, found ${String(options)}`);
   }
-  for (const [name, value, minimum] of [['instances', instances, 1], ['warmupFrames', warmup, 0], ['measuredFrames', count, 1]] as const) {
-    if (!Number.isInteger(value) || value < minimum) throw new Error(`BENCH_SAME_FRAME: ${name} found ${value}, needed integer >= ${minimum}`);
-  }
-  if (options.busyArm && !arms.includes(options.busyArm)) throw new Error(`BENCH_SAME_FRAME: busyArm ${options.busyArm} absent from pair`);
-  const busyMs = options.busyMs ?? 0;
-  if (!Number.isFinite(busyMs) || busyMs < 0) throw new Error(`BENCH_SAME_FRAME: busyMs found ${busyMs}, needed finite >= 0`);
+  const { warmupFrames: warmup = 60, measuredFrames: count = 76, busyArm, busyMs = 0 } = options;
+  arms = validatePair('BENCH_SAME_FRAME', skeleton, arms, instances, warmup, count);
+  if (busyArm !== undefined && !arms.includes(busyArm)) throw new Error(`BENCH_SAME_FRAME: busyArm ${String(busyArm)} absent from pair`);
+  if (!Number.isFinite(busyMs) || busyMs < 0) throw new Error(`BENCH_SAME_FRAME: busyMs found ${String(busyMs)}, needed finite >= 0`);
   await disposePreparedStage();
   const { renderer, counters } = await getRenderer();
   const gl = renderer.gl;
   const scene = new Container();
   const prepared: PreparedStage[] = [];
   const pending: Array<{ query: WebGLQuery; frame: number; arm: number }> = [];
+  let queryOpen = false;
   const gl2 = gl instanceof WebGL2RenderingContext ? gl : null;
   const ext = gl2?.getExtension('EXT_disjoint_timer_query_webgl2') as {
     TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number;
@@ -312,9 +339,12 @@ export async function runSameFramePair(
     // Scissor confines even oversized geometry to its half; both renders retain
     // the other half. Pixi resets GL state at the start of the next frame.
     gl.enable(gl.SCISSOR_TEST);
-    gl.scissor(index * CANVAS_WIDTH, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-    prepared[index].drawAll({ clear: false, transform: offsets[index] });
-    gl.disable(gl.SCISSOR_TEST);
+    try {
+      gl.scissor(index * CANVAS_WIDTH, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+      prepared[index].drawAll({ clear: false, transform: offsets[index] });
+    } finally {
+      gl.disable(gl.SCISSOR_TEST);
+    }
   };
   const clear = () => {
     gl.disable(gl.SCISSOR_TEST);
@@ -342,20 +372,21 @@ export async function runSameFramePair(
         const t0 = performance.now();
         prepared[index].poseAll(1 / 60);
         const t1 = performance.now();
-        if (options.busyArm === arms[index]) {
+        if (busyArm === arms[index]) {
           const until = performance.now() + busyMs;
           while (performance.now() < until) { /* deliberate per-arm CPU negative control */ }
         }
-        let query: WebGLQuery | null = null;
         if (f >= 0 && gl2 && ext) {
-          query = gl2.createQuery();
+          const query = gl2.createQuery();
           if (!query) throw new Error('BENCH_SAME_FRAME_GPU: createQuery failed');
+          pending.push({ query, frame: f, arm: index });
           gl2.beginQuery(ext.TIME_ELAPSED_EXT, query);
+          queryOpen = true;
         }
         drawArm(index);
-        if (query && gl2 && ext) {
+        if (queryOpen && gl2 && ext) {
           gl2.endQuery(ext.TIME_ELAPSED_EXT);
-          pending.push({ query, frame: f, arm: index });
+          queryOpen = false;
         }
         const t2 = performance.now();
         samples[index] = { arm: arms[index], poseMs: t1 - t0, submitMs: t2 - t1, cpuMs: t2 - t0, drawCalls: counters.drawCalls };
@@ -402,10 +433,14 @@ export async function runSameFramePair(
       drawCallsPass: rows.every(row => row.arms.every(a => a.drawCalls > 0 && a.drawCalls <= (skeleton === 'spineboy' ? 1 : 3))),
     };
   } finally {
+    if (queryOpen && gl2 && ext) gl2.endQuery(ext.TIME_ELAPSED_EXT);
     for (const entry of pending) gl2?.deleteQuery(entry.query);
     scene.removeChildren(); scene.destroy();
-    await disposePreparedStage();
-    renderer.resize(CANVAS_WIDTH, CANVAS_HEIGHT);
+    try {
+      await disposePreparedStage();
+    } finally {
+      renderer.resize(CANVAS_WIDTH, CANVAS_HEIGHT);
+    }
   }
 }
 
@@ -414,10 +449,7 @@ export async function runIsolatedCompletionPair(
   skeleton: BenchSkeleton, arms: [BenchArm, BenchArm], instances: number,
   warmupFrames = 60, measuredFrames = 180,
 ) {
-  if (arms[0] === arms[1] || !Number.isInteger(instances) || instances < 1 ||
-      !Number.isInteger(warmupFrames) || warmupFrames < 0 || !Number.isInteger(measuredFrames) || measuredFrames < 1) {
-    throw new Error('BENCH_ISOLATED: distinct arms and positive integral workload required');
-  }
+  arms = validatePair('BENCH_ISOLATED', skeleton, arms, instances, warmupFrames, measuredFrames);
   await disposePreparedStage();
   const { renderer, counters } = await getRenderer();
   renderer.resize(CANVAS_WIDTH, CANVAS_HEIGHT);

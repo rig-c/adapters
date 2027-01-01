@@ -1,14 +1,20 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { root } from '../workspaces.mjs';
+import { buildCompareEntry } from './compare-build.mjs';
+
+function isPath(value) {
+  return typeof value === 'string' && value.trim() !== '' && !value.includes('\0');
+}
 
 export function parseCompareBundleArgs(args) {
   const selectors = args.flatMap((value, index) =>
-    value === '--compare-bundle' || value.startsWith('--compare-bundle=') ? [index] : [],
+    value === '--compare-bundle' || (typeof value === 'string' && value.startsWith('--compare-bundle=')) ? [index] : [],
   );
   if (selectors.length === 0) return null;
   if (selectors.length > 1) {
@@ -19,46 +25,91 @@ export function parseCompareBundleArgs(args) {
   const value = selector.startsWith('--compare-bundle=')
     ? selector.slice('--compare-bundle='.length)
     : (args[index + 1] ?? '');
-  if (!value || value.startsWith('--')) {
+  if (!isPath(value) || value.startsWith('--')) {
     throw new Error('BENCH_COMPARE_BUNDLE: missing path after --compare-bundle');
   }
   return value;
 }
 
-function resolveCompareBundleEntry(compareBundleInput) {
-  const resolvedInput = resolve(root, compareBundleInput);
-  if (!existsSync(resolvedInput)) {
-    throw new Error(
-      `BENCH_COMPARE_BUNDLE: path not found "${compareBundleInput}" (${resolvedInput})`,
-    );
+// Follow the caller's package link (including linked installs), then check every
+// link below it. Only a genuinely absent file may trigger a conventional fallback.
+function packageFile(directory, physicalRoot, target) {
+  if (!isPath(target) || win32.parse(target).root || target.split(/[\\/]/).includes('..')) {
+    throw new Error(`expected a package-relative file, got ${JSON.stringify(target)}`);
   }
-  const st = statSync(resolvedInput);
-  if (!st.isDirectory()) return resolvedInput;
+  const file = resolve(directory, target);
+  let current = directory;
+  let stat;
+  for (const component of relative(directory, file).split(sep)) {
+    current = join(current, component);
+    stat = lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (stat.isSymbolicLink()) {
+      const destination = realpathSync(current);
+      const rel = relative(physicalRoot, destination);
+      if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) {
+        throw new Error(`"${current}" links outside the package to "${destination}"`);
+      }
+      stat = statSync(destination);
+    }
+  }
+  if (!stat.isFile()) throw new Error(`expected a regular file at "${file}"`);
+  return file;
+}
 
-  const candidates = [];
-  const pkgPath = join(resolvedInput, 'package.json');
-  if (existsSync(pkgPath)) {
-    try {
-      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
-      const exp = pkg.exports?.['.'];
-      const exportImport = typeof exp === 'string' ? exp : exp?.import;
-      if (typeof exportImport === 'string') candidates.push(resolve(resolvedInput, exportImport));
-      if (typeof pkg.main === 'string') candidates.push(resolve(resolvedInput, pkg.main));
-    } catch {
-      // fall through to standard entry paths
-    }
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function manifestEntry(path) {
+  let pkg;
+  try {
+    pkg = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (error) {
+    throw new Error(`cannot read package.json: ${error.message}`);
   }
-  candidates.push(
-    join(resolvedInput, 'dist/index.js'),
-    join(resolvedInput, 'src/index.ts'),
-  );
-  for (const candidate of candidates) {
-    if (existsSync(candidate) && !statSync(candidate).isDirectory()) {
-      return candidate;
+  if (!isRecord(pkg)) throw new Error('expected a package.json object');
+  if (Object.hasOwn(pkg, 'exports')) {
+    let entry = pkg.exports;
+    if (isRecord(entry) && Object.hasOwn(entry, '.')) entry = entry['.'];
+    while (isRecord(entry)) {
+      const condition = ['import', 'browser', 'default'].find(key => Object.hasOwn(entry, key));
+      if (!condition) break;
+      entry = entry[condition];
     }
+    if (!isPath(entry)) throw new Error('expected a package.json exports entry for the root module');
+    return entry;
+  }
+  if (!Object.hasOwn(pkg, 'main')) return null;
+  if (!isPath(pkg.main)) throw new Error('expected a package.json main path');
+  return pkg.main;
+}
+
+function resolveCompareBundleEntry(input) {
+  if (!isPath(input)) throw new Error('BENCH_COMPARE_BUNDLE: expected a non-empty path without NUL');
+  const directory = resolve(root, input);
+  try {
+    const stat = statSync(directory, { throwIfNoEntry: false });
+    if (!stat) throw new Error(`path not found "${directory}"`);
+    if (stat.isFile()) return directory;
+    if (!stat.isDirectory()) throw new Error('expected a regular file or package directory');
+
+    const physicalRoot = realpathSync(directory);
+    const find = target => packageFile(directory, physicalRoot, target);
+    const manifest = find('package.json');
+    const declared = manifest && manifestEntry(manifest);
+    if (declared) {
+      const entry = find(declared);
+      if (!entry) throw new Error(`package.json entry "${declared}" not found`);
+      return entry;
+    }
+    const fallback = find('dist/index.js') ?? find('src/index.ts');
+    if (fallback) return fallback;
+  } catch (error) {
+    throw new Error(`BENCH_COMPARE_BUNDLE: ${error.message} in "${input}"`);
   }
   throw new Error(
-    `BENCH_COMPARE_BUNDLE: no entry module found in directory "${compareBundleInput}" (${resolvedInput})`,
+    `BENCH_COMPARE_BUNDLE: no entry module found in directory "${input}" (${directory})`,
   );
 }
 
@@ -81,187 +132,81 @@ export const {
 export default p;
 `;
 
-function hasNamedExports(esmText, names) {
-  const exportMatches = [...esmText.matchAll(/export\s*\{([^}]*)\}/g)];
-  const exported = new Set();
-  for (const m of exportMatches) {
-    for (const part of m[1].split(',')) {
-      const tokens = part.trim().split(/\s+as\s+/);
-      const exportedName = (tokens[1] ?? tokens[0] ?? '').trim();
-      if (exportedName) exported.add(exportedName);
-    }
-  }
-  for (const m of esmText.matchAll(/export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z0-9_$]+)/g)) {
-    exported.add(m[1]);
-  }
-  return names.every((n) => exported.has(n));
+function sizes(buf) {
+  return { rawBytes: buf.byteLength, gzipBytes: gzipSync(buf, { level: 9 }).byteLength };
 }
 
 export async function prepareCompareBundle(compareBundleInput) {
   const entryFile = resolveCompareBundleEntry(compareBundleInput);
   const tmpDir = mkdtempSync(join(tmpdir(), 'bench-compare-'));
 
-  const buildEsm = async (entryPath, external, plugins = [], aliasPlayTarget = null, shimPixiPath = null) => {
-    let buf;
-    if (typeof Bun !== 'undefined' && typeof Bun.build === 'function') {
-      const result = await Bun.build({
-        entrypoints: [entryPath],
-        minify: true,
-        format: 'esm',
-        target: 'browser',
-        external,
-        plugins,
-      });
-      if (!result.success || result.outputs.length === 0) {
-        throw new Error(
-          `BENCH_COMPARE_BUNDLE: failed to build "${compareBundleInput}": ${JSON.stringify(result.logs)}`,
-        );
+  async function build(options) {
+    try {
+      if (typeof Bun !== 'undefined' && typeof Bun.build === 'function') {
+        return await buildCompareEntry(options);
       }
-      buf = Buffer.from(await result.outputs[0].arrayBuffer());
-    } else {
-      const outPath = join(
-        tmpDir,
-        `out-${Math.random().toString(36).slice(2)}.mjs`,
+      const builder = fileURLToPath(new URL('./compare-build.mjs', import.meta.url));
+      const output = join(tmpDir, 'out.mjs');
+      const sub = spawnSync('bun', [builder, JSON.stringify(options), output], { cwd: root, encoding: 'utf8' });
+      if (sub.error) throw sub.error;
+      if (sub.status !== 0) throw new Error(sub.stderr);
+      return { buf: readFileSync(output), names: JSON.parse(sub.stdout) };
+    } catch (error) {
+      throw new Error(
+        `BENCH_COMPARE_BUNDLE: failed to bundle "${compareBundleInput}": ${error.message}`,
       );
-      const scriptPath = join(
-        tmpDir,
-        `build-${Math.random().toString(36).slice(2)}.mjs`,
-      );
-      writeFileSync(
-        scriptPath,
-        `import { writeFileSync } from 'node:fs';
-const plugins = [];
-const aliasPlayTarget = ${JSON.stringify(aliasPlayTarget)};
-const shimPixiPath = ${JSON.stringify(shimPixiPath)};
-if (aliasPlayTarget) {
-  plugins.push({
-    name: 'alias-compare-rig-play',
-    setup(build) {
-      build.onResolve({ filter: /^@rig-c\\/play$/ }, () => ({ path: aliasPlayTarget }));
-    },
-  });
-}
-if (shimPixiPath) {
-  plugins.push({
-    name: 'shim-pixi-host',
-    setup(build) {
-      build.onResolve({ filter: /^pixi\\.js$/ }, () => ({ path: shimPixiPath }));
-    },
-  });
-}
-const res = await Bun.build({
-  entrypoints: [${JSON.stringify(entryPath)}],
-  minify: true,
-  format: 'esm',
-  target: 'browser',
-  external: ${JSON.stringify(external)},
-  plugins,
-});
-if (!res.success || res.outputs.length === 0) {
-  console.error(JSON.stringify(res.logs));
-  process.exit(1);
-}
-writeFileSync(${JSON.stringify(outPath)}, Buffer.from(await res.outputs[0].arrayBuffer()));
-`,
-      );
-      const sub = spawnSync('bun', [scriptPath], { cwd: root, stdio: 'pipe' });
-      if (sub.status !== 0 || !existsSync(outPath)) {
-        throw new Error(
-          `BENCH_COMPARE_BUNDLE: failed to build "${compareBundleInput}": ${sub.stderr.toString('utf8')}`,
-        );
-      }
-      buf = readFileSync(outPath);
     }
-    return {
-      buf,
-      text: buf.toString('utf8'),
-      rawBytes: buf.byteLength,
-      gzipBytes: gzipSync(buf, { level: 9 }).byteLength,
-    };
-  };
+  }
 
   try {
-    let directBuild = null;
-    try {
-      directBuild = await buildEsm(entryFile, ['pixi.js']);
-    } catch (err) {
-      throw new Error(
-        `BENCH_COMPARE_BUNDLE: failed to bundle "${compareBundleInput}": ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-
-    let finalEntryPath = entryFile;
-    let aliasPlugins = [];
+    const direct = await build({ entryPath: entryFile, external: ['pixi.js'], inspect: true });
+    const hasLoader = direct.names.includes('loadModel');
+    const hasPixi = direct.names.includes('PixiRig');
+    let entryPath = entryFile;
     let mode = 'rig-pixi-bundle';
-
-    if (hasNamedExports(directBuild.text, ['loadModel', 'PixiRig'])) {
-      finalEntryPath = entryFile;
-    } else if (hasNamedExports(directBuild.text, ['loadModel', 'RigPlayer'])) {
-      mode = 'rig-play';
-      finalEntryPath = join(tmpDir, 'compare-rig-entry.ts');
-      writeFileSync(
-        finalEntryPath,
-        `export { loadModel, RigPlayer } from ${JSON.stringify(entryFile)};
-export { PixiRenderer, PixiRig } from ${JSON.stringify(resolve(root, 'packages/pixi/src/index.ts'))};\n`,
-      );
-      aliasPlugins = [
-        {
-          name: 'alias-compare-rig-play',
-          setup(build) {
-            build.onResolve({ filter: /^@rig-c\/play$/ }, () => ({ path: entryFile }));
-          },
-        },
-      ];
-    } else if (hasNamedExports(directBuild.text, ['PixiRig'])) {
+    if (hasPixi && !hasLoader) {
       throw new Error(
         `BENCH_COMPARE_BUNDLE: "${compareBundleInput}" is an @rig-c/pixi package (exports PixiRig without loadModel) and is not a comparison input; pass an @rig-c/play package/bundle or a module exporting { loadModel, PixiRig }`,
       );
-    } else {
-      throw new Error(
-        `BENCH_COMPARE_BUNDLE: "${compareBundleInput}" must export { loadModel, PixiRig } or an @rig-c/play package/bundle exporting { loadModel, RigPlayer }`,
+    }
+    if (!hasPixi) {
+      if (!hasLoader || !direct.names.includes('RigPlayer')) {
+        throw new Error(
+          `BENCH_COMPARE_BUNDLE: "${compareBundleInput}" must export { loadModel, PixiRig } or an @rig-c/play package/bundle exporting { loadModel, RigPlayer }`,
+        );
+      }
+      mode = 'rig-play';
+      entryPath = join(tmpDir, 'compare-rig-entry.ts');
+      writeFileSync(
+        entryPath,
+        `export { loadModel, RigPlayer } from ${JSON.stringify(entryFile)};
+export { PixiRenderer, PixiRig } from ${JSON.stringify(resolve(root, 'packages/pixi/src/index.ts'))};\n`,
       );
     }
 
-    const pixiShimPath = join(tmpDir, 'pixi-host-shim.mjs');
-    writeFileSync(pixiShimPath, PIXI_HOST_SHIM_CODE);
-    const browserPlugins = [
-      ...aliasPlugins,
-      {
-        name: 'shim-pixi-host',
-        setup(build) {
-          build.onResolve({ filter: /^pixi\.js$/ }, () => ({ path: pixiShimPath }));
-        },
-      },
-    ];
-
+    const shimPixiPath = join(tmpDir, 'pixi-host-shim.mjs');
+    writeFileSync(shimPixiPath, PIXI_HOST_SHIM_CODE);
+    const options = { entryPath, aliasPlayTarget: hasPixi ? null : entryFile };
     const [adapterAndRuntime, includingPixiHost, browserBuild] = await Promise.all([
-      buildEsm(finalEntryPath, ['pixi.js'], aliasPlugins, mode === 'rig-play' ? entryFile : null, null),
-      buildEsm(finalEntryPath, [], aliasPlugins, mode === 'rig-play' ? entryFile : null, null),
-      buildEsm(finalEntryPath, [], browserPlugins, mode === 'rig-play' ? entryFile : null, pixiShimPath),
+      hasPixi ? direct : build({ ...options, external: ['pixi.js'] }),
+      build({ ...options, external: [] }),
+      build({ ...options, external: [], shimPixiPath, inspect: true }),
     ]);
 
-    if (!hasNamedExports(browserBuild.text, ['loadModel', 'PixiRig'])) {
+    if (!browserBuild.names.includes('loadModel') || !browserBuild.names.includes('PixiRig')) {
       throw new Error(
         `BENCH_COMPARE_BUNDLE: compiled bundle for "${compareBundleInput}" is missing { loadModel, PixiRig } exports`,
       );
     }
 
-    const sha256 = createHash('sha256').update(adapterAndRuntime.buf).digest('hex');
-
     return {
       sourcePath: compareBundleInput,
       resolvedPath: entryFile,
       mode,
-      sha256,
-      adapterAndRuntime: {
-        rawBytes: adapterAndRuntime.rawBytes,
-        gzipBytes: adapterAndRuntime.gzipBytes,
-      },
-      includingPixiHost: {
-        rawBytes: includingPixiHost.rawBytes,
-        gzipBytes: includingPixiHost.gzipBytes,
-      },
-      browserCode: browserBuild.text,
+      sha256: createHash('sha256').update(adapterAndRuntime.buf).digest('hex'),
+      adapterAndRuntime: sizes(adapterAndRuntime.buf),
+      includingPixiHost: sizes(includingPixiHost.buf),
+      browserCode: browserBuild.buf.toString('utf8'),
     };
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -301,11 +246,7 @@ export { PixiRenderer, PixiRig } from ${JSON.stringify(resolve(root, 'packages/p
     if (!result.success || result.outputs.length === 0) {
       throw new Error(`BENCH_BUNDLE_FAILED: ${JSON.stringify(result.logs)}`);
     }
-    const buf = Buffer.from(await result.outputs[0].arrayBuffer());
-    return {
-      rawBytes: buf.byteLength,
-      gzipBytes: gzipSync(buf, { level: 9 }).byteLength,
-    };
+    return sizes(Buffer.from(await result.outputs[0].arrayBuffer()));
   };
 
   try {
