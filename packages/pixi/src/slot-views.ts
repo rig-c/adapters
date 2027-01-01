@@ -1,4 +1,5 @@
 import { ColorMatrixFilter, Mesh, MeshGeometry, Sprite, Texture, type BLEND_MODES, type Graphics } from 'pixi.js';
+import { isImmutableSpan } from '@rig-c/adapters-shared';
 import type { LiveNumbers } from '@rig-c/play';
 import { numberSource, numberOffset, numberCount, type DrawNumbers, type DrawSlot, type DrawMesh, type DrawRegion } from './live.ts';
 import type { PixiColorMatrix, ValidatedClip } from './validation.ts';
@@ -213,6 +214,21 @@ export function updateRegionView(
   return sprite;
 }
 
+// Convert in the destination, comparing only up to the first difference.
+// Moving meshes then take a straight copy loop, without temporary views.
+function copyFloats(target: Float32Array, source: LiveNumbers, offset: number, force: boolean): boolean {
+  let changed = force;
+  let i = 0;
+  while (!changed && i < target.length) {
+    const previous = target[i];
+    target[i] = source[offset + i];
+    changed = target[i] !== previous;
+    i++;
+  }
+  for (; i < target.length; i++) target[i] = source[offset + i];
+  return changed;
+}
+
 export function updateMeshView(
   meshes: Map<string, MeshSlotEntry>,
   state: GeometryState,
@@ -278,8 +294,6 @@ export function updateMeshView(
     meshes.set(poolKey, entry);
     item.meshEntry = entry;
   } else {
-    // LiveFrame has a frame generation, not per-span dirtiness. A new pose
-    // conservatively uploads each mesh; a repeated unchanged lease skips it.
     if (entry.positions.length !== count) {
       const positions = new Float32Array(count);
       for (let i = 0; i < count; i += 2) {
@@ -291,41 +305,17 @@ export function updateMeshView(
       entry.positionBuffer = entry.geometry.getBuffer('aPosition');
       entry.verticesRef = verts;
       state.positionUploadCount++;
-    } else if (liveInput) {
-      if (state.alwaysReuploadGeometry || !livePositionsUnchanged) {
-        const positions = entry.positions;
-        // Typed assignment converts Float64 to Float32 without a transient
-        // subarray view; checked leases keep the same indexed read boundary.
-        if (points instanceof Float64Array) {
-          for (let i = 0; i < count; i++) positions[i] = points[offset + i];
-        } else {
-          for (let i = 0; i < count; i++) positions[i] = points[offset + i];
-        }
-        entry.positionBuffer.update();
-        state.positionUploadCount++;
-      }
-      entry.verticesRef = verts;
     } else {
-      const positions = entry.positions;
-      let changed = state.alwaysReuploadGeometry;
-      for (let i = 0; i < count; i += 2) {
-        const x = Math.fround(points[offset + i]);
-        const y = Math.fround(points[offset + i + 1]);
-        if (positions[i] !== x || positions[i + 1] !== y) {
-          positions[i] = x;
-          positions[i + 1] = y;
-          changed = true;
-        }
-      }
-      entry.verticesRef = verts;
-      if (changed) {
+      if ((state.alwaysReuploadGeometry || !liveInput || !livePositionsUnchanged) &&
+          copyFloats(entry.positions, points, offset, state.alwaysReuploadGeometry)) {
         entry.positionBuffer.update();
         state.positionUploadCount++;
       }
+      entry.verticesRef = verts;
     }
 
     // Read indexed values directly; retain GPU buffers across checked leases too.
-    if (state.alwaysReuploadGeometry || entry.uvsRef !== slot.uvs) {
+    if (state.alwaysReuploadGeometry || entry.uvsRef !== slot.uvs || !isImmutableSpan(slot.uvs, liveInput)) {
       let uvs = entry.geometry.uvs;
       // A new static-array identity requests an upload under the snapshot
       // contract, even when its values match. Keep the GPU buffer in place.
@@ -335,14 +325,13 @@ export function updateMeshView(
         entry.geometry.uvs = uvs;
         changed = true;
       }
-      for (let i = 0; i < uvs.length; i++) {
-        const value = Math.fround(slot.uvs[i]);
-        if (uvs[i] !== value) { uvs[i] = value; changed = true; }
+      if (copyFloats(uvs, slot.uvs, 0, changed)) {
+        entry.geometry.getBuffer('aUV').update();
+        state.uvUploadCount++;
       }
-      if (changed) { entry.geometry.getBuffer('aUV').update(); state.uvUploadCount++; }
       entry.uvsRef = slot.uvs;
     }
-    if (state.alwaysReuploadGeometry || entry.trianglesRef !== slot.triangles) {
+    if (state.alwaysReuploadGeometry || entry.trianglesRef !== slot.triangles || !isImmutableSpan(slot.triangles, liveInput)) {
       let indices = entry.geometry.indices;
       let changed = state.alwaysReuploadGeometry || entry.trianglesRef !== slot.triangles;
       if (indices.length !== slot.triangles.length) {
@@ -385,12 +374,14 @@ function applyColorAndBlend(
     if (!entry.darkFilter) {
       entry.darkFilter = new ColorMatrixFilter();
     }
-    entry.darkFilter.matrix = item.darkMatrix;
-    entry.darkFilter.blendMode = item.blendMode;
+    if (entry.darkFilter.matrix !== item.darkMatrix) entry.darkFilter.matrix = item.darkMatrix;
+    if (entry.darkFilter.blendMode !== item.blendMode) entry.darkFilter.blendMode = item.blendMode;
     if (view.tint !== 0xffffff) view.tint = 0xffffff;
     if (view.alpha !== 1) view.alpha = 1;
     if (view.blendMode !== 'normal') view.blendMode = 'normal';
-    view.filters = [entry.darkFilter];
+    if (!entry.darkApplied || view.filters?.[0] !== entry.darkFilter || view.filters.length !== 1) {
+      view.filters = [entry.darkFilter];
+    }
     entry.darkApplied = true;
   } else {
     if (entry.darkApplied) {
