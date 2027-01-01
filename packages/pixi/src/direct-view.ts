@@ -18,6 +18,9 @@ export function directViewCounts(): { views: number; pipes: number } {
   return { views, pipes: directPipeCount() };
 }
 
+const commonFields = ['kind', 'slot', 'page', 'blend', 'pma', 'tint', 'uvs'];
+const meshFields = [...commonFields, 'vertices', 'triangles', 'sequence'];
+const regionFields = [...commonFields, 'corners'];
 const regionIndices = [0, 1, 2, 0, 2, 3];
 // The record stores BL, UL, UR, BR. The stock Pixi index payload uses UL, UR, BR, BL.
 const regionOffsets = [2, 4, 6, 0];
@@ -29,6 +32,11 @@ function refuse(code: string, ordinal: number, slot: string, detail: string): ne
 // Both buffers narrow JS numbers to Float32. Check before committing the draw.
 function fitsFloat32(value: number): boolean {
   return Number.isFinite(value) && Number.isFinite(Math.fround(value));
+}
+
+// Keep the named refusal even when the value shadows conversion methods.
+function describeNumber(value: unknown): string {
+  return typeof value === 'number' ? String(value) : typeof value;
 }
 
 interface DrawPlan {
@@ -50,13 +58,18 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
   private readonly plans: DrawPlan[] = [];
   private readonly spanTokens = new WeakMap<LiveNumbers, number>();
   private nextSpanToken = 1;
+  private submittedRoundPixels = 0;
 
   constructor(refreshPages: () => boolean) {
     super({ blendMode: 'normal', autoGarbageCollect: false });
     this.onRender = (renderer) => {
+      if (this.destroyed) return;
       const pipe = directPipeFor(renderer);
-      if (refreshPages()) {
-        this.layout++;
+      const pagesChanged = refreshPages();
+      if (pagesChanged) this.layout++;
+      // Pixi's roundPixels setter does not mark the view dirty.
+      if (pagesChanged || this.submittedRoundPixels !== this._roundPixels) {
+        this.submittedRoundPixels = this._roundPixels;
         this.onViewUpdate();
       }
       pipe.prepare(this);
@@ -70,9 +83,16 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
     blends: Blends,
     liveChecks: boolean,
   ): void {
+    if (this.destroyed) {
+      throw new Error('PIXI_DIRECT_FRAME: cannot fill a destroyed direct view (expected an active view)');
+    }
+    if ('order' in frame) {
+      if (!Object.hasOwn(frame, 'order')) throw new Error('PIXI_DIRECT_FRAME: expected an own frame.order array');
+      this.fillOrder(frame.order, textureFor, blends, false, true);
+      return;
+    }
     try {
-      if ('order' in frame) this.fillOrder(frame.order, textureFor, blends, false, true);
-      else this.fillOrder(this.liveViews.read(frame), textureFor, blends, true, liveChecks);
+      this.fillOrder(this.liveViews.read(frame), textureFor, blends, true, liveChecks);
     } finally {
       this.liveViews.release();
     }
@@ -105,16 +125,28 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
 
     // Validate slot kinds before acquiring any render resources.
     for (let ordinal = 0; ordinal < order.length; ordinal++) {
+      if (!indexed && !Object.hasOwn(order, ordinal)) {
+        refuse('SLOT', ordinal, '<unnamed>', 'expected an own frame.order entry');
+      }
       const slot: DrawSlot = order[ordinal];
       const slotName = typeof slot?.slot === 'string' ? slot.slot : '<unnamed>';
       if (!slot || (slot.kind !== 'region' && slot.kind !== 'mesh')) {
         refuse('SLOT', ordinal, slotName, 'expected a region or mesh');
+      }
+      if (!indexed) {
+        if (typeof slot.slot !== 'string' || typeof slot.page !== 'string') {
+          refuse('SLOT', ordinal, slotName, 'expected string slot and page names');
+        }
+        for (const field of slot.kind === 'mesh' ? meshFields : regionFields) {
+          if (!Object.hasOwn(slot, field)) refuse('SLOT', ordinal, slotName, `expected an own ${field} field`);
+        }
       }
     }
 
     // Resolve the full frame before changing any currently submitted draw data.
     for (let ordinal = 0; ordinal < order.length; ordinal++) {
       const slot = order[ordinal];
+      if (typeof slot.blend !== 'string') refuse('BLEND', ordinal, slot.slot, `found ${typeof slot.blend}; expected a blend name`);
       const blendMode = Object.hasOwn(blends, slot.blend) ? blends[slot.blend] : undefined;
       if (blendMode === undefined) refuse('BLEND', ordinal, slot.slot, `found ${slot.blend}; expected Normal, Additive, Multiply, or Screen`);
       if (typeof slot.pma !== 'boolean') refuse('PMA', ordinal, slot.slot, 'expected a boolean page alpha mode');
@@ -134,13 +166,16 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
         const positions = numberSource(points);
         const start = numberOffset(points);
         for (let i = 0; i < count; i++) {
-          if (!fitsFloat32(positions[start + i])) {
-            refuse('GEOMETRY', ordinal, slot.slot, `found ${pointField}[${i}]=${positions[start + i]}; expected a finite Float32`);
+          if (!indexed && !Object.hasOwn(positions, i)) refuse('GEOMETRY', ordinal, slot.slot, `missing ${pointField}[${i}]; expected an own coordinate`);
+          const value = positions[start + i];
+          if (!fitsFloat32(value)) {
+            refuse('GEOMETRY', ordinal, slot.slot, `found ${pointField}[${i}]=${describeNumber(value)}; expected a finite Float32`);
           }
         }
         const tint = numberSource(slot.tint);
         const tintOffset = numberOffset(slot.tint);
         for (let i = 0; i < 4; i++) {
+          if (!indexed && !Object.hasOwn(tint, i)) refuse('TINT', ordinal, slot.slot, `missing tint[${i}]; expected an own channel`);
           if (!Number.isFinite(tint[tintOffset + i])) refuse('TINT', ordinal, slot.slot, `expected finite tint[${i}]`);
         }
       }
@@ -151,7 +186,9 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
       const uvToken = this.spanToken(slot.uvs, indexed);
       if (uvToken === 0 || old?.uvToken !== uvToken) {
         for (let i = 0; i < count; i++) {
-          if (!fitsFloat32(slot.uvs[i])) refuse('UV', ordinal, slot.slot, `found uvs[${i}]=${slot.uvs[i]}; expected a finite Float32`);
+          if (!indexed && !Object.hasOwn(slot.uvs, i)) refuse('UV', ordinal, slot.slot, `missing uvs[${i}]; expected an own coordinate`);
+          const value = slot.uvs[i];
+          if (!fitsFloat32(value)) refuse('UV', ordinal, slot.slot, `found uvs[${i}]=${describeNumber(value)}; expected a finite Float32`);
         }
       }
 
@@ -166,9 +203,10 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
       let indexChanged = old?.indices.length !== indices.length;
       if (indexToken === 0 || old?.indexToken !== indexToken || old.positions.length !== count) {
         for (let i = 0; i < indices.length; i++) {
+          if (!indexed && !isRegion && !Object.hasOwn(indices, i)) refuse('INDEX', ordinal, slot.slot, `missing triangles[${i}]; expected an own index`);
           const index = indices[i];
           if (!Number.isInteger(index) || index < 0 || index >= count / 2) {
-            refuse('INDEX', ordinal, slot.slot, `found triangles[${i}]=${index}; expected an integer in 0..${count / 2 - 1}`);
+            refuse('INDEX', ordinal, slot.slot, `found triangles[${i}]=${describeNumber(index)}; expected an integer in 0..${count / 2 - 1}`);
           }
           indexChanged ||= old.indices[i] !== index;
         }
@@ -189,6 +227,9 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
         old.positions.length !== count || old.texture !== texture || old.blendMode !== blendMode;
     }
 
+    // Compare the actual Float32 payload while copying. Mutable inputs can
+    // change in place, and repeated doubles can narrow to the same value.
+    let dirty = layoutChanged;
     for (let ordinal = 0; ordinal < order.length; ordinal++) {
       const slot = order[ordinal];
       const { texture, blendMode, uvToken, indexToken, indexChanged } = plans[ordinal];
@@ -211,14 +252,18 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
       const start = numberOffset(points);
       for (let i = 0; i < count; i += 2) {
         const offset = isRegion ? regionOffsets[i / 2] : i;
+        const x = draw.positions[i], y = draw.positions[i + 1];
         draw.positions[i] = positions[start + offset];
         draw.positions[i + 1] = -positions[start + offset + 1];
+        dirty ||= x !== draw.positions[i] || y !== draw.positions[i + 1];
       }
       if (uvToken === 0 || draw.uvToken !== uvToken) {
         for (let i = 0; i < count; i += 2) {
           const offset = isRegion ? regionOffsets[i / 2] : i;
+          const u = draw.uvs[i], v = draw.uvs[i + 1];
           draw.uvs[i] = slot.uvs[offset];
           draw.uvs[i + 1] = slot.uvs[offset + 1];
+          dirty ||= u !== draw.uvs[i] || v !== draw.uvs[i + 1];
         }
       }
       draw.uvToken = uvToken;
@@ -228,14 +273,17 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
       const r = Math.round(clamp01(tint[offset]) * 255);
       const g = Math.round(clamp01(tint[offset + 1]) * 255);
       const b = Math.round(clamp01(tint[offset + 2]) * 255);
-      draw.tint = r | (g << 8) | (b << 16);
-      draw.alpha = clamp01(tint[offset + 3]);
+      const color = r | (g << 8) | (b << 16);
+      const alpha = clamp01(tint[offset + 3]);
+      dirty ||= draw.tint !== color || draw.alpha !== alpha;
+      draw.tint = color;
+      draw.alpha = alpha;
     }
 
     draws.length = order.length;
     plans.length = order.length;
     if (layoutChanged) this.layout++;
-    this.onViewUpdate();
+    if (dirty) this.onViewUpdate();
   }
 
   protected updateBounds(): void {

@@ -23,6 +23,20 @@ export type PixiColorMatrix = [
   number, number, number, number, number,
 ];
 
+// Invalid objects can shadow toString or lack a prototype altogether.
+function describe(value: unknown): string {
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'function') return 'function';
+  return value !== null && typeof value === 'object' ? 'object' : String(value);
+}
+
+function channel(values: LiveNumbers, index: number, field: string, caller: string): number {
+  const value = values && Object.hasOwn(values, index) ? values[index] : undefined;
+  if (value === undefined || !Number.isFinite(value)) {
+    throw new Error(`${caller}: non-finite ${field}[${index}]=${describe(value)} (expected own finite number)`);
+  }
+  return clamp01(value);
+}
 
 /**
  * Maps a `PosedSlot.tint` tuple (`[r, g, b, a]` in `0..1`) to PixiJS
@@ -32,10 +46,10 @@ export function tintToPixi(tint: LiveNumbers): {
   color: number;
   alpha: number;
 } {
-  const r = Math.round(clamp01(tint[0]) * 255);
-  const g = Math.round(clamp01(tint[1]) * 255);
-  const b = Math.round(clamp01(tint[2]) * 255);
-  const alpha = clamp01(tint[3]);
+  const r = Math.round(channel(tint, 0, 'tint', 'tintToPixi') * 255);
+  const g = Math.round(channel(tint, 1, 'tint', 'tintToPixi') * 255);
+  const b = Math.round(channel(tint, 2, 'tint', 'tintToPixi') * 255);
+  const alpha = channel(tint, 3, 'tint', 'tintToPixi');
   return {
     color: (r << 16) | (g << 8) | b,
     alpha,
@@ -52,17 +66,25 @@ export function darkTintColorMatrix(
   tint: LiveNumbers,
   dark: LiveNumbers,
 ): PixiColorMatrix {
-  return darkMatrixAt(tint, 0, dark);
+  const caller = 'darkTintColorMatrix';
+  return colorMatrix(
+    channel(tint, 0, 'tint', caller), channel(tint, 1, 'tint', caller),
+    channel(tint, 2, 'tint', caller), channel(tint, 3, 'tint', caller),
+    channel(dark, 0, 'dark', caller), channel(dark, 1, 'dark', caller), channel(dark, 2, 'dark', caller),
+  );
 }
 
+// The renderer controls dynamic tuple checks before reaching this path.
 export function darkMatrixAt(tint: LiveNumbers, offset: number, dark: LiveNumbers): PixiColorMatrix {
-  const r = clamp01(tint[offset]);
-  const g = clamp01(tint[offset + 1]);
-  const b = clamp01(tint[offset + 2]);
-  const a = clamp01(tint[offset + 3]);
-  const dr = clamp01(dark[0]);
-  const dg = clamp01(dark[1]);
-  const db = clamp01(dark[2]);
+  return colorMatrix(
+    clamp01(tint[offset]), clamp01(tint[offset + 1]), clamp01(tint[offset + 2]), clamp01(tint[offset + 3]),
+    clamp01(dark[0]), clamp01(dark[1]), clamp01(dark[2]),
+  );
+}
+
+function colorMatrix(
+  r: number, g: number, b: number, a: number, dr: number, dg: number, db: number,
+): PixiColorMatrix {
   return [
     r - dr, 0, 0, 0, dr,
     0, g - dg, 0, 0, dg,
@@ -134,6 +156,25 @@ function segmentsIntersect(
   return false;
 }
 
+function finiteAt(
+  source: LiveNumbers, offset: number, index: number, field: string, slot: string, page: string,
+): number {
+  const key = offset + index;
+  const value = Object.hasOwn(source, key) ? source[key] : undefined;
+  if (value === undefined || !Number.isFinite(value)) {
+    throw new Error(
+      `PixiRenderer: slot "${slot}" on page "${page}" has non-finite ${field}[${index}]=${describe(value)} (expected own finite number)`,
+    );
+  }
+  return value;
+}
+
+function assertFiniteValues(values: DrawNumbers, count: number, field: string, slot: string, page: string): void {
+  const source = numberSource(values);
+  const offset = numberOffset(values);
+  for (let i = 0; i < count; i++) finiteAt(source, offset, i, field, slot, page);
+}
+
 export function assertFiniteTuple(
   values: DrawNumbers,
   expectedLength: number,
@@ -145,18 +186,10 @@ export function assertFiniteTuple(
   const count = indexed || Array.isArray(values) ? numberCount(values) : -1;
   if (count !== expectedLength) {
     throw new Error(
-      `PixiRenderer: slot "${slot}" on page "${page}" has invalid ${field} length ${count < 0 ? 'non-array' : count} (expected ${expectedLength})`,
+      `PixiRenderer: slot "${slot}" on page "${page}" has invalid ${field} length ${count === -1 ? 'non-array' : describe(count)} (expected ${expectedLength})`,
     );
   }
-  const source = numberSource(values);
-  const offset = numberOffset(values);
-  for (let i = 0; i < count; i++) {
-    if (!Number.isFinite(source[offset + i])) {
-      throw new Error(
-        `PixiRenderer: slot "${slot}" on page "${page}" has non-finite ${field}[${i}]=${String(source[offset + i])} (expected finite number)`,
-      );
-    }
-  }
+  assertFiniteValues(values, count, field, slot, page);
 }
 
 export function assertFiniteEvenArray(
@@ -168,20 +201,12 @@ export function assertFiniteEvenArray(
   indexed = false,
 ): void {
   const count = indexed || Array.isArray(values) ? numberCount(values) : -1;
-  if (count < minLength || count % 2 !== 0) {
+  if (!Number.isSafeInteger(count) || count < minLength || count % 2 !== 0) {
     throw new Error(
-      `PixiRenderer: slot "${slot}" on page "${page}" has invalid ${field} length ${count < 0 ? 'non-array' : count} (expected even length >= ${minLength})`,
+      `PixiRenderer: slot "${slot}" on page "${page}" has invalid ${field} length ${count === -1 ? 'non-array' : describe(count)} (expected even length >= ${minLength})`,
     );
   }
-  const source = numberSource(values);
-  const offset = numberOffset(values);
-  for (let i = 0; i < count; i++) {
-    if (!Number.isFinite(source[offset + i])) {
-      throw new Error(
-        `PixiRenderer: slot "${slot}" on page "${page}" has non-finite ${field}[${i}]=${String(source[offset + i])} (expected finite number)`,
-      );
-    }
-  }
+  assertFiniteValues(values, count, field, slot, page);
 }
 
 export interface ValidatedClip {
@@ -195,23 +220,28 @@ export function validateClip(clip: DrawClip, slot: string, page: string, indexed
       `PixiRenderer: slot "${slot}" on page "${page}" has invalid clip value (expected PosedClip object)`,
     );
   }
-  if (typeof clip.inverse !== 'boolean' || typeof clip.convex !== 'boolean') {
+  const inverse = Object.hasOwn(clip, 'inverse') ? clip.inverse : undefined;
+  const convex = Object.hasOwn(clip, 'convex') ? clip.convex : undefined;
+  if (typeof inverse !== 'boolean' || typeof convex !== 'boolean') {
     throw new Error(
-      `PixiRenderer: slot "${slot}" on page "${page}" has invalid clip flags inverse=${String(clip.inverse)}, convex=${String(clip.convex)} (expected booleans)`,
+      `PixiRenderer: slot "${slot}" on page "${page}" has invalid clip flags inverse=${describe(inverse)}, convex=${describe(convex)} (expected own booleans)`,
     );
   }
-  if ((!indexed && !Array.isArray(clip.polygon)) || clip.polygon.length < 6 || clip.polygon.length % 2 !== 0) {
+  const polygon = Object.hasOwn(clip, 'polygon') ? clip.polygon : undefined;
+  const length = polygon && (indexed || Array.isArray(polygon)) ? polygon.length : -1;
+  if (!polygon || !Number.isSafeInteger(length) || length < 6 || length > 0xffffffff || length % 2 !== 0) {
+    const reason = typeof length === 'number' && length >= 0 && length < 6 ? 'fewer than 3 vertices' : 'invalid length';
     throw new Error(
-      `PixiRenderer: slot "${slot}" on page "${page}" carries an unbuildable clip polygon with fewer than 3 vertices: length=${Array.isArray(clip.polygon) ? clip.polygon.length : 'non-array'} (expected even length >= 6)`,
+      `PixiRenderer: slot "${slot}" on page "${page}" carries an unbuildable clip polygon with ${reason}: length=${length === -1 ? 'non-array' : describe(length)} (expected even length >= 6)`,
     );
   }
-  const poly = clip.polygon;
-  for (let i = 0; i < poly.length; i++) {
-    if (!Number.isFinite(poly[i])) {
-      throw new Error(
-        `PixiRenderer: slot "${slot}" on page "${page}" has non-finite clip.polygon[${i}]=${String(poly[i])} (expected finite number)`,
-      );
-    }
+
+  // Read borrowed coordinates once. Reflection flips both area and turns,
+  // so all geometry checks can use the exact screen points Pixi will draw.
+  const poly = new Array<number>(length);
+  for (let i = 0; i < length; i += 2) {
+    poly[i] = finiteAt(polygon, 0, i, 'clip.polygon', slot, page);
+    poly[i + 1] = -finiteAt(polygon, 0, i + 1, 'clip.polygon', slot, page);
   }
 
   const n = poly.length / 2;
@@ -250,13 +280,18 @@ export function validateClip(clip: DrawClip, slot: string, page: string, indexed
   }
 
   const area2 = polygonSignedArea2(poly);
+  if (!Number.isFinite(area2)) {
+    throw new Error(
+      `PixiRenderer: slot "${slot}" on page "${page}" has non-finite clip polygon double area=${area2} (expected finite area)`,
+    );
+  }
   if (Math.abs(area2) <= 1e-9) {
     throw new Error(
       `PixiRenderer: slot "${slot}" on page "${page}" carries an unbuildable collinear / zero-area clip polygon (expected non-degenerate polygon with area > 0)`,
     );
   }
 
-  if (clip.convex) {
+  if (convex) {
     const sign = area2 > 0 ? 1 : -1;
     for (let i = 0; i < n; i++) {
       const j = (i + 1) % n;
@@ -277,15 +312,7 @@ export function validateClip(clip: DrawClip, slot: string, page: string, indexed
     }
   }
 
-  const screenPolygon = new Array<number>(poly.length);
-  for (let i = 0; i < poly.length; i += 2) {
-    screenPolygon[i] = poly[i];
-    screenPolygon[i + 1] = -poly[i + 1];
-  }
-  return {
-    screenPolygon,
-    inverse: clip.inverse,
-  };
+  return { screenPolygon: poly, inverse };
 }
 
 export function drawClipIntoGraphics(graphics: Graphics, clip: ValidatedClip): void {

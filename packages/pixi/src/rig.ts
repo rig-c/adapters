@@ -1,5 +1,5 @@
 import { RetainedRuntimeFrame } from './live.ts';
-import { isDirectViewEnabled } from './direct-view.ts';
+import { setDirectViewEnabled } from './direct-view.ts';
 import {
   type BoneAdjust,
   type BoneWorld,
@@ -17,7 +17,7 @@ import {
   type TrackEntry,
 } from '@rig-c/play';
 import { Container, type DestroyOptions, Ticker } from 'pixi.js';
-import { destroyDirectView, renderRigFrame, type PixiRigResourceCounts, PixiRenderer } from './renderer.ts';
+import { renderRigFrame, type PixiRigResourceCounts, PixiRenderer } from './renderer.ts';
 import { createRigPlayer, type PixiRigOptions } from './rig-setup.ts';
 
 export type { PixiRigOptions } from './rig-setup.ts';
@@ -40,9 +40,7 @@ export class PixiRig extends Container {
   readonly player: RigPlayer;
   readonly renderer: PixiRenderer;
 
-  private ticker: Ticker | null;
-  private autoUpdate: boolean;
-  private tickerAttached = false;
+  private ticker: Ticker | null = null;
   private lastDrawnFrame: PosedFrame | null = null;
   private readonly retainedRuntimeFrame = new RetainedRuntimeFrame();
   private readonly snapshotSeed = (): PosedFrame => this.player.posedFrame();
@@ -59,21 +57,32 @@ export class PixiRig extends Container {
     if (options.renderGroup === true) {
       this.renderer.useRenderGroup = true;
     }
-    this.ticker = options.ticker === undefined ? Ticker.shared : options.ticker;
-    this.autoUpdate = options.autoUpdate ?? this.ticker !== null;
+    try {
+      const initialFrame = this.player.posedFrame();
+      this.renderer.render(initialFrame);
+      this.lastDrawnFrame = initialFrame;
 
-    // Render the initial setup pose into this container immediately.
-    const initialFrame = this.player.posedFrame();
-    this.lastDrawnFrame = initialFrame;
-    this.renderer.render(initialFrame);
-
-    if (this.autoUpdate && this.ticker) {
-      this.attachTicker();
+      if (options.autoUpdate ?? true) {
+        // add() may link the listener before starting the ticker throws.
+        this.ticker = options.ticker === undefined ? Ticker.shared : options.ticker;
+        this.ticker?.add(this.onTick);
+      }
+    } catch (error) {
+      const attaching = this.ticker !== null;
+      this.releaseRig();
+      if (attaching) {
+        throw new Error(`PixiRig: ticker.add failed (expected a live Ticker): ${String(error)}`, { cause: error });
+      }
+      throw error;
     }
   }
 
   private readonly onTick = (ticker: Ticker): void => {
     if (this.rigDestroyed) return;
+    if (this.renderer.isDisposed) {
+      this.detachTicker();
+      return;
+    }
     this.advance(ticker.deltaMS / 1000);
   };
 
@@ -81,24 +90,23 @@ export class PixiRig extends Container {
     if (this.rigDestroyed) {
       throw new Error(`PixiRig: cannot call ${method}() on a destroyed PixiRig`);
     }
-  }
-
-  private attachTicker(): void {
-    if (this.tickerAttached || !this.ticker || this.rigDestroyed) return;
-    this.ticker.add(this.onTick);
-    this.tickerAttached = true;
+    if (this.renderer.isDisposed) {
+      throw new Error(`PixiRig: cannot call ${method}() with a disposed PixiRenderer`);
+    }
   }
 
   private detachTicker(): void {
-    if (!this.tickerAttached || !this.ticker) return;
-    this.ticker.remove(this.onTick);
-    this.tickerAttached = false;
+    const ticker = this.ticker;
+    this.ticker = null;
+    // A host may destroy its ticker first. Pixi then reports zero listeners
+    // but remove() would dereference the destroyed list head.
+    if (ticker && ticker.count !== 0 && typeof ticker.remove === 'function') ticker.remove(this.onTick);
   }
 
   /**
    * Starts playing animation `name` (with optional `loop`, `track`, `mix`,
    * `alpha`, `additive`), draws the initial frame of the animation immediately,
-   * and attaches to the configured `Ticker` if `autoUpdate` is enabled.
+   * and continues on the ticker configured at construction.
    */
   play(name: string, options: PlayOptions = {}): void {
     this.ensureActive('play');
@@ -109,9 +117,6 @@ export class PixiRig extends Container {
     }
     this.player.play(name, options);
     this.drawCurrent();
-    if (this.autoUpdate && this.ticker) {
-      this.attachTicker();
-    }
   }
 
   /**
@@ -151,14 +156,8 @@ export class PixiRig extends Container {
   draw(): PosedFrame {
     this.ensureActive('draw');
     const frame = this.player.posedFrame();
-    if (isDirectViewEnabled(this)) {
-      renderRigFrame(this, frame);
-      this.lastDrawnFrame = frame;
-    } else {
-      this.lastDrawnFrame = frame;
-      this.renderer.render(frame);
-      destroyDirectView(this.renderer);
-    }
+    renderRigFrame(this, frame);
+    this.lastDrawnFrame = frame;
     return frame;
   }
 
@@ -189,6 +188,8 @@ export class PixiRig extends Container {
   }
 
   private drawCurrent(): void {
+    // An event or completion callback can tear down the rig during advance.
+    if (this.rigDestroyed || this.renderer.isDisposed) return;
     this.renderFrame(this.player.poser === 'runtime' ? this.player.liveFrame() : this.player.posedFrame());
   }
 
@@ -237,16 +238,19 @@ export class PixiRig extends Container {
 
   /** Current playback time in seconds on track 0. */
   get time(): number {
+    this.ensureActive('time');
     return this.player.time;
   }
 
   /** Currently playing animation name on track 0, or `null` if none. */
   get current(): string | null {
+    this.ensureActive('current');
     return this.player.current;
   }
 
   /** Playback speed multiplier (`>= 0`). `0` holds the current frame. */
   get timescale(): number {
+    this.ensureActive('timescale');
     return this.player.timeScale;
   }
 
@@ -262,6 +266,7 @@ export class PixiRig extends Container {
 
   /** Alias for `timescale` matching `RigPlayer.timeScale`. */
   get timeScale(): number {
+    this.ensureActive('timeScale');
     return this.player.timeScale;
   }
 
@@ -271,6 +276,7 @@ export class PixiRig extends Container {
 
   /** Active skin name, or `undefined` when no skin is set. Setting re-poses and re-draws immediately. */
   get skin(): string | undefined {
+    this.ensureActive('skin');
     return this.player.skin;
   }
 
@@ -282,6 +288,7 @@ export class PixiRig extends Container {
 
   /** Active slot filter (`SlotFilter | null`). Setting re-draws immediately. */
   get slots(): SlotFilter | null {
+    this.ensureActive('slots');
     return this.player.slots;
   }
 
@@ -293,6 +300,7 @@ export class PixiRig extends Container {
 
   /** Whole-skeleton tint multiplier `[r, g, b, a]`. Setting re-draws immediately. */
   get color(): [number, number, number, number] {
+    this.ensureActive('color');
     return this.player.color;
   }
 
@@ -304,6 +312,7 @@ export class PixiRig extends Container {
 
   /** Per-pose bone adjustment callback (`BoneAdjust | null`). Setting re-poses and re-draws immediately. */
   get adjust(): BoneAdjust | null {
+    this.ensureActive('adjust');
     return this.player.adjust;
   }
 
@@ -415,7 +424,13 @@ export class PixiRig extends Container {
    */
   override destroy(options?: DestroyOptions): void {
     if (this.rigDestroyed) return;
+    this.releaseRig(options);
+  }
+
+  private releaseRig(options?: DestroyOptions): void {
     this.rigDestroyed = true;
+    setDirectViewEnabled(this, false);
+    this.lastDrawnFrame = null;
     this.detachTicker();
     this.renderer.dispose();
     this.player.dispose();
