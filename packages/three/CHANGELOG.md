@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.2](https://github.com/rig-c/adapters/compare/three-v0.2.1...three-v0.2.2) (2027-01-02)
+
+
+### Performance Improvements
+
+* **three:** reuse slot buffers and skip unchanged draw writes ([#205](https://github.com/rig-c/adapters/pull/205)) ([15fae98](https://github.com/rig-c/adapters/commit/15fae9835fcf7170f502babd7d6634161a042fa9)), closes [#204](https://github.com/rig-c/adapters/issues/204)
+
+
+### Bug Fixes
+
+* **shared:** publish cold live seeds only after validation, release borrowed spans on throwing getters, freeze detached static copies, avoid copying unchanged buffers, and isolate smoke server ([#215](https://github.com/rig-c/adapters/pull/215), [#211](https://github.com/rig-c/adapters/pull/211)) ([090b301](https://github.com/rig-c/adapters/commit/090b301884bd01b77866731a2bf114bcb0fbf255), [aa70fc6](https://github.com/rig-c/adapters/commit/aa70fc63a85abda21c2517fe15daeab0cfe45a29))
+
 ## [0.2.1](https://github.com/rig-c/adapters/compare/three-v0.2.0...three-v0.2.1) (2027-01-01)
 
 

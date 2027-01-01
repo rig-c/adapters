@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.2](https://github.com/rig-c/adapters/compare/phaser-v0.2.1...phaser-v0.2.2) (2027-01-02)
+
+
+### Performance Improvements
+
+* **phaser:** reuse slot buffers and skip unchanged draw writes ([#205](https://github.com/rig-c/adapters/pull/205)) ([15fae98](https://github.com/rig-c/adapters/commit/15fae9835fcf7170f502babd7d6634161a042fa9)), closes [#204](https://github.com/rig-c/adapters/issues/204)
+
+
+### Bug Fixes
+
+* **phaser, shared:** preflight missing texture backing before scene edits, suspend rendering during WebGL context loss until restore, skip held coordinate writes and redundant clip serializations, share equal validated stencils, and harden live span validation ([#215](https://github.com/rig-c/adapters/pull/215)) ([090b301](https://github.com/rig-c/adapters/commit/090b301884bd01b77866731a2bf114bcb0fbf255)), closes [#214](https://github.com/rig-c/adapters/issues/214)
+* **phaser:** harden validation and clip caching ([#212](https://github.com/rig-c/adapters/pull/212)) ([3afa70d](https://github.com/rig-c/adapters/commit/3afa70d15e616d13009dc654086365359aeacb46)), closes [#209](https://github.com/rig-c/adapters/issues/209)
+* **shared:** harden live validation and isolate smoke server ([#211](https://github.com/rig-c/adapters/pull/211)) ([aa70fc6](https://github.com/rig-c/adapters/commit/aa70fc63a85abda21c2517fe15daeab0cfe45a29)), closes [#208](https://github.com/rig-c/adapters/issues/208)
+
 ## [0.2.1](https://github.com/rig-c/adapters/compare/phaser-v0.2.0...phaser-v0.2.1) (2027-01-01)
 
 
