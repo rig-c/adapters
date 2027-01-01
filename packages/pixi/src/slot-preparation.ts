@@ -114,7 +114,7 @@ export class PageCursor {
     const image = this.pageImage;
     if (!image || !order.length || order.length !== this.reusableCount ||
         assets.pageImages.get(this.pageName) !== image ||
-        (image.naturalWidth || image.width) !== this.pw || (image.naturalHeight || image.height) !== this.ph) return false;
+        (image.naturalWidth ?? image.width) !== this.pw || (image.naturalHeight ?? image.height) !== this.ph) return false;
     for (let i = 0; i < order.length; i++) {
       const slot = order[i];
       const item = items[i];
@@ -190,8 +190,9 @@ export class PageCursor {
           );
         }
 
-        const fw = fetched.naturalWidth || fetched.width;
-        const fh = fetched.naturalHeight || fetched.height;
+        // A layout size cannot make an undecoded image drawable.
+        const fw = fetched.naturalWidth ?? fetched.width;
+        const fh = fetched.naturalHeight ?? fetched.height;
         if (!Number.isFinite(fw) || !Number.isFinite(fh) || fw <= 0 || fh <= 0) {
           throw new Error(
             `PixiRenderer: slot "${slotName}" page "${pageName}" has invalid image dimensions ${String(fw)}x${String(fh)} (expected positive decoded dimensions)`,

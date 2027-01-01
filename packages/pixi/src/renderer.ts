@@ -13,11 +13,17 @@ import { destroySlotViews, type MeshSlotEntry, type RegionSlotEntry } from './sl
 import { PageCursor, createItem, type SlotItem, type ValidatedPageInfo } from './slot-preparation.ts';
 import { submitSlots, updateRenderGroup } from './slot-scene.ts';
 
+const snapshotFields = ['kind', 'slot', 'page', 'blend', 'pma', 'tint', 'uvs', 'dark', 'clip'];
+const regionFields = [...snapshotFields, 'corners'];
+const meshFields = [...snapshotFields, 'vertices', 'triangles', 'sequence'];
+
 const directViews = new WeakMap<PixiRenderer, {
   view: ReturnType<typeof createDirectView>;
   textureFor: (slot: DrawSlot, ordinal: number) => Texture;
 }>();
 const directAccess = new WeakMap<PixiRenderer, {
+  begin: () => void;
+  end: () => void;
   createPages: () => DirectPageTextures;
   pageImageFor: (slot: DrawSlot, ordinal: number) => HTMLImageElement;
   updateGroup: () => void;
@@ -45,30 +51,34 @@ export function renderRigFrame(rig: Container & { renderer: PixiRenderer; player
 
   if (renderer.isDisposed) throw new Error('PIXI_DIRECT_FRAME: expected an active PixiRenderer');
   const access = directAccess.get(renderer)!;
-  const previous = directViews.get(renderer);
-  let state = previous;
-  if (!state || state.view.destroyed) {
-    const pages = access.createPages();
-    const view = createDirectView(() => pages.refresh());
-    view.once('destroyed', () => pages.destroy());
-    state = {
-      view,
-      textureFor: (slot, ordinal) => pages.get(access.pageImageFor(slot, ordinal), slot.pma),
-    };
-  }
-  const { view, textureFor } = state;
+  access.begin();
   try {
-    view.fill(frame, textureFor, BLEND_PIXI, renderer.liveFrameChecks);
-  } catch (error) {
-    if (state !== previous) view.destroy();
-    throw error;
-  }
-
-  access.updateGroup();
-  if (state !== previous || view.parent !== rig) {
-    access.enter();
-    rig.addChild(view);
-    directViews.set(renderer, state);
+    const previous = directViews.get(renderer);
+    let state = previous;
+    if (!state || state.view.destroyed) {
+      const pages = access.createPages();
+      const view = createDirectView(() => pages.refresh());
+      view.once('destroyed', () => pages.destroy());
+      state = {
+        view,
+        textureFor: (slot, ordinal) => pages.get(access.pageImageFor(slot, ordinal), slot.pma),
+      };
+    }
+    const { view, textureFor } = state;
+    try {
+      view.fill(frame, textureFor, BLEND_PIXI, renderer.liveFrameChecks);
+      access.updateGroup();
+      if (state !== previous || view.parent !== rig) {
+        access.enter();
+        rig.addChild(view);
+        directViews.set(renderer, state);
+      }
+    } catch (error) {
+      if (state !== previous) view.destroy();
+      throw error;
+    }
+  } finally {
+    access.end();
   }
 }
 
@@ -122,8 +132,7 @@ export class PixiRenderer {
   alwaysReuploadGeometry = false;
   /** Validate dynamic live tuples; snapshots always retain full validation. */
   liveFrameChecks = true;
-  private liveInput = false;
-  private livePositionsUnchanged = false;
+  private rendering = false;
   private lastLiveFrame: WeakRef<LiveFrame> | null = null;
   private lastLiveGeneration = -1;
   /**
@@ -151,7 +160,7 @@ export class PixiRenderer {
   private readonly maskPool: Graphics[] = [];
   private rootMask: Graphics | null = null;
   private readonly validatedClips = new Map<DrawClip, ValidatedClip>();
-  private readonly liveViews = new LiveDrawViews();
+  private liveViews: LiveDrawViews | null = null;
   private readonly validatedPages = new Map<string, ValidatedPageInfo>();
   private readonly slotCounts = new Map<string, { generation: number; count: number }>();
   private drawGeneration = 0;
@@ -164,11 +173,13 @@ export class PixiRenderer {
     private readonly assets: ModelAssets,
   ) {
     directAccess.set(this, {
+      begin: () => this.beginRender(),
+      end: () => this.endRender(),
       createPages: () => new DirectPageTextures((pageImage, pma) => this.textures.sourceFor(pageImage, pma)),
       pageImageFor: (slot, ordinal) => {
         const pageImage = this.assets.pageImages.get(slot.page);
-        const width = pageImage?.naturalWidth || pageImage?.width || 0;
-        const height = pageImage?.naturalHeight || pageImage?.height || 0;
+        const width = pageImage?.naturalWidth ?? pageImage?.width ?? 0;
+        const height = pageImage?.naturalHeight ?? pageImage?.height ?? 0;
         if (!pageImage || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
           throw new Error(`PIXI_DIRECT_PAGE: drawOrder[${ordinal}] slot "${slot.slot}" page "${slot.page}" needs a decoded page image`);
         }
@@ -264,43 +275,48 @@ export class PixiRenderer {
    * so a refused frame never leaves a half-updated scene graph.
    */
   render(frame: PosedFrame | LiveFrame): void {
-    if (!frame || typeof frame !== 'object') {
-      throw new Error('PixiRenderer: frame.order is missing or not an array (expected PosedFrame or LiveFrame)');
-    }
-    if ('order' in frame) {
-      this.lastLiveFrame = null;
-      this.renderOrder(frame.order, false);
-      return;
-    }
-    // read() checks the generation before renderOrder can touch scene objects.
+    this.beginRender();
     try {
+      if (!frame || typeof frame !== 'object') {
+        throw new Error('PixiRenderer: frame.order is missing or not an array (expected PosedFrame or LiveFrame)');
+      }
+      if ('order' in frame) {
+        if (!Object.hasOwn(frame, 'order')) throw new Error('PixiRenderer: expected an own frame.order array');
+        this.lastLiveFrame = null;
+        this.renderOrder(frame.order, false, false);
+        return;
+      }
+      this.liveViews ??= new LiveDrawViews();
       const order = this.liveViews.read(frame);
       const generation = frame.generation;
-      this.liveInput = true;
       const sameFrame = this.lastLiveFrame?.deref() === frame;
-      this.livePositionsUnchanged = sameFrame && this.lastLiveGeneration === generation;
-      this.renderOrder(order, true);
+      this.renderOrder(order, true, sameFrame && this.lastLiveGeneration === generation);
       if (!sameFrame) this.lastLiveFrame = new WeakRef(frame);
       this.lastLiveGeneration = generation;
     } finally {
-      this.liveInput = false;
-      this.livePositionsUnchanged = false;
-      this.liveViews.release();
+      this.liveViews?.release();
       if (this.validatedClips.size) this.validatedClips.clear();
+      this.endRender();
     }
   }
 
-  private renderOrder(order: readonly DrawSlot[], indexed: boolean): void {
-    if (this.disposed) {
-      throw new Error(
-        'PixiRenderer: cannot render on a disposed PixiRenderer (expected active renderer)',
-      );
-    }
+  private beginRender(): void {
+    if (this.disposed) throw new Error('PixiRenderer: cannot render on a disposed PixiRenderer (expected active renderer)');
+    if (this.rendering) throw new Error('PixiRenderer: render already in progress (expected the previous render to finish)');
+    if (this.root.destroyed) throw new Error('PixiRenderer: destroyed root (expected a live container)');
+    this.rendering = true;
+  }
+
+  private endRender(): void {
+    this.rendering = false;
+    if (this.disposed) this.releaseResources();
+  }
+
+  private renderOrder(order: readonly DrawSlot[], indexed: boolean, held: boolean): void {
     if (!Array.isArray(order)) {
       throw new Error('PixiRenderer: frame.order is missing or not an array (expected PosedFrame)');
     }
 
-    if (this.validatedClips.size) this.validatedClips.clear();
     if (this.validatedPages.size) this.validatedPages.clear();
     // Reuse counters without rebuilding the Map's backing table every draw.
     const generation = this.drawGeneration = (this.drawGeneration + 1) >>> 0;
@@ -318,6 +334,9 @@ export class PixiRenderer {
     if (!reuse) {
       this.pageCursor.reset();
       for (let i = 0; i < slotCount; i++) {
+        if (!indexed && !Object.hasOwn(order, i)) {
+          throw new Error(`PixiRenderer: missing frame.order[${i}] (expected an own slot entry)`);
+        }
         const item = this.prepareSlot(order[i], i, indexed);
         if (item.clipPlan) hasClip = true;
         if (i === 0) rootClip = item.clipPlan;
@@ -329,7 +348,7 @@ export class PixiRenderer {
     );
     this.rootMask = submitSlots(
       this.root, this, prepared, slotCount, this.regionPool, this.meshPool,
-      this.liveInput, this.livePositionsUnchanged, rootClip, this.rootMask, this.maskPool, reuse,
+      indexed, held, rootClip, this.rootMask, this.maskPool, reuse,
     );
     if (plainLive && !reuse && !hasClip) this.pageCursor.rememberLive(prepared, slotCount);
   }
@@ -354,7 +373,15 @@ export class PixiRenderer {
    */
   dispose(): void {
     if (this.disposed) return;
+    // Pixi dispatches child events synchronously. A listener can dispose
+    // during submission, while the outer call still needs its pooled rows.
     this.disposed = true;
+    if (!this.rendering) this.releaseResources();
+  }
+
+  private releaseResources(): void {
+    this.liveViews = null;
+    this.lastLiveFrame = null;
     destroyDirectView(this);
     if (this.root.mask) {
       this.root.setMask({ inverse: false });
@@ -383,6 +410,13 @@ export class PixiRenderer {
   );
 
   private prepareSlot(slot: DrawSlot, index: number, indexed: boolean): SlotItem {
+    if (!indexed && slot && typeof slot === 'object') {
+      for (const key of slot.kind === 'mesh' ? meshFields : regionFields) {
+        if (!Object.hasOwn(slot, key) && key in slot) {
+          throw new Error(`PixiRenderer: frame.order[${index}] has inherited ${key} (expected an own slot field)`);
+        }
+      }
+    }
     const item = this.preparedPool[index] ??= createItem(slot);
     const name = typeof slot?.slot === 'string' && slot.slot.length ? slot.slot : '<unnamed>';
     const sameName = item.cachedSlotName === name;
@@ -402,7 +436,9 @@ export class PixiRenderer {
     }
     const occurrence = counter.count++;
     if (!sameName || occurrence !== item.cachedOccurrence) {
-      item.poolKey = occurrence === 0 ? name : `${name}\u0000${occurrence}`;
+      // Keep ordinary names allocation-free. Prefix every exceptional key
+      // with its occurrence, including the first use of a name containing NUL.
+      item.poolKey = occurrence === 0 && !name.includes('\0') ? name : `${occurrence}\0${name}`;
       item.cachedOccurrence = occurrence;
       item.regionEntry = undefined;
       item.meshEntry = undefined;

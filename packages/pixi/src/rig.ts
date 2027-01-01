@@ -42,7 +42,7 @@ export class PixiRig extends Container {
 
   private ticker: Ticker | null = null;
   private lastDrawnFrame: PosedFrame | null = null;
-  private readonly retainedRuntimeFrame = new RetainedRuntimeFrame();
+  private retainedRuntimeFrame: RetainedRuntimeFrame | null = new RetainedRuntimeFrame();
   private readonly snapshotSeed = (): PosedFrame => this.player.posedFrame();
   private rigDestroyed = false;
 
@@ -53,7 +53,6 @@ export class PixiRig extends Container {
     this.assets = assets;
     this.renderer = new PixiRenderer(this, assets);
     this.renderer.liveFrameChecks = options.liveFrameChecks ?? false;
-    this.retainedRuntimeFrame.liveFrameChecks = this.renderer.liveFrameChecks;
     if (options.renderGroup === true) {
       this.renderer.useRenderGroup = true;
     }
@@ -157,7 +156,7 @@ export class PixiRig extends Container {
     this.ensureActive('draw');
     const frame = this.player.posedFrame();
     renderRigFrame(this, frame);
-    this.lastDrawnFrame = frame;
+    if (!this.rigDestroyed) this.lastDrawnFrame = frame;
     return frame;
   }
 
@@ -169,7 +168,7 @@ export class PixiRig extends Container {
     this.ensureActive('renderFrame');
     if ('order' in frame) {
       renderRigFrame(this, frame);
-      this.lastDrawnFrame = frame;
+      if (!this.rigDestroyed) this.lastDrawnFrame = frame;
       return;
     }
     if (frame.generation !== this.player.generation) {
@@ -182,6 +181,8 @@ export class PixiRig extends Container {
       return;
     }
     renderRigFrame(this, frame);
+    // A native child event can destroy the rig inside renderRigFrame.
+    if (!this.retainedRuntimeFrame || this.renderer.isDisposed) return;
     this.retainedRuntimeFrame.liveFrameChecks = this.renderer.liveFrameChecks;
     this.retainedRuntimeFrame.capture(frame, this.snapshotSeed);
     this.lastDrawnFrame = null;
@@ -199,7 +200,7 @@ export class PixiRig extends Container {
    */
   drawnFrame(): PosedFrame {
     this.ensureActive('drawnFrame');
-    return this.lastDrawnFrame ??= this.retainedRuntimeFrame.snapshot();
+    return this.lastDrawnFrame ??= this.retainedRuntimeFrame!.snapshot();
   }
 
   /**
@@ -431,9 +432,18 @@ export class PixiRig extends Container {
     this.rigDestroyed = true;
     setDirectViewEnabled(this, false);
     this.lastDrawnFrame = null;
-    this.detachTicker();
-    this.renderer.dispose();
-    this.player.dispose();
-    super.destroy(options);
+    this.retainedRuntimeFrame = null;
+    // Host ticker overrides and native destruction listeners may throw.
+    // Keep unwinding ownership even when an earlier release fails.
+    try {
+      this.detachTicker();
+    } finally {
+      try {
+        this.renderer.dispose();
+      } finally {
+        try { this.player.dispose(); }
+        finally { super.destroy(options); }
+      }
+    }
   }
 }

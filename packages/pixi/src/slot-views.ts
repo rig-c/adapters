@@ -1,7 +1,7 @@
 import { ColorMatrixFilter, Mesh, MeshGeometry, Sprite, Texture, type BLEND_MODES, type Graphics } from 'pixi.js';
 import { isImmutableSpan } from '@rig-c/adapters-shared';
 import type { LiveNumbers } from '@rig-c/play';
-import { numberSource, numberOffset, numberCount, type DrawNumbers, type DrawSlot, type DrawMesh, type DrawRegion } from './live.ts';
+import { numberSource, numberOffset, numberCount, type DrawSlot, type DrawMesh, type DrawRegion } from './live.ts';
 import type { PixiColorMatrix, ValidatedClip } from './validation.ts';
 
 type GeometryBuffer = ReturnType<MeshGeometry['getBuffer']>;
@@ -46,7 +46,6 @@ export interface MeshSlotEntry {
   geometry: MeshGeometry;
   positionBuffer: GeometryBuffer;
   positions: Float32Array;
-  verticesRef: DrawNumbers | null;
   uvsRef: LiveNumbers | null;
   trianglesRef: LiveNumbers | null;
   page: string | null;
@@ -140,7 +139,7 @@ export function updateRegionView(
     sprite.label = slot.slot;
   }
   const textureChanged = entry.texture !== item.texture;
-  if (textureChanged) {
+  if (sprite.texture !== item.texture) {
     sprite.texture = item.texture;
   }
   entry.uvsRef = slot.uvs;
@@ -183,7 +182,7 @@ export function updateRegionView(
     const sulY = -c3;
     const surX = c4;
     const surY = -c5;
-    sprite.position.set(sulX, sulY);
+    if (sprite.x !== sulX || sprite.y !== sulY) sprite.position.set(sulX, sulY);
     const abX = surX - sulX;
     const abY = surY - sulY;
     const cdX = sblX - sulX;
@@ -282,7 +281,6 @@ export function updateMeshView(
       geometry,
       positionBuffer: geometry.getBuffer('aPosition'),
       positions,
-      verticesRef: verts,
       uvsRef: slot.uvs,
       trianglesRef: slot.triangles,
       page: slot.page,
@@ -303,7 +301,6 @@ export function updateMeshView(
       entry.positions = positions;
       entry.geometry.positions = positions;
       entry.positionBuffer = entry.geometry.getBuffer('aPosition');
-      entry.verticesRef = verts;
       state.positionUploadCount++;
     } else {
       if ((state.alwaysReuploadGeometry || !liveInput || !livePositionsUnchanged) &&
@@ -311,7 +308,6 @@ export function updateMeshView(
         entry.positionBuffer.update();
         state.positionUploadCount++;
       }
-      entry.verticesRef = verts;
     }
 
     // Read indexed values directly; retain GPU buffers across checked leases too.
