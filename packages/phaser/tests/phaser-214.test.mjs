@@ -73,12 +73,16 @@ for (const missing of ['context', 'source', 'wrapper', 'handle']) {
     const source = view.texture.source[0], wrapper = source.glTexture;
     const next = { order: [{ ...slot, vertices: [2, ...slot.vertices.slice(1)] }] };
     try {
-      if (missing === 'context') native.contextLost = true;
-      if (missing === 'source') view.texture.source.length = 0;
-      if (missing === 'wrapper') source.glTexture = null;
-      if (missing === 'handle') wrapper.webGLTexture = null;
-      expect(() => renderer.render(next)).toThrow(missing === 'context'
-        ? /PhaserRenderer: .*context.*lost/ : /slot "__proto__".*page "constructor".*texture/);
+      if (missing === 'context') {
+        native.contextLost = true;
+        // Context loss suspends rendering without throwing so advance/restore loops survive.
+        renderer.render(next);
+      } else {
+        if (missing === 'source') view.texture.source.length = 0;
+        if (missing === 'wrapper') source.glTexture = null;
+        if (missing === 'handle') wrapper.webGLTexture = null;
+        expect(() => renderer.render(next)).toThrow(/slot "__proto__".*page "constructor".*texture/);
+      }
       expect(renderer.drawnFrame).toBe(frame);
       expect(view.vertices[0]).toBe(0);
       native.contextLost = false;

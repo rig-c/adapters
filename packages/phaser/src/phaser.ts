@@ -271,7 +271,7 @@ export class PhaserRenderer {
     if (this.disposed) throw new Error('PhaserRenderer: render called after dispose (expected a live renderer)');
     if (this.rendering) throw new Error('PhaserRenderer: render already in progress (expected the previous render to finish)');
     if (this.container.isDestroyed || !this.container.scene) throw new Error('PhaserRenderer: destroyed container (expected a live scene container)');
-    if (this.native.contextLost) throw new Error('PhaserRenderer: WebGL context lost (expected a restored renderer)');
+    if (this.native.contextLost) return;
     if (!frame || typeof frame !== 'object') throw new Error('PhaserRenderer: invalid frame.order (expected PosedFrame array)');
     const posed = 'order' in frame;
     this.rendering = true;
