@@ -189,6 +189,7 @@ export class PixiRenderer {
         }
         destroySlotViews(this.regionPool, this.meshPool, this.maskPool, this.textures.regionTextures);
         this.lastLiveFrame = null;
+        this.pageCursor.reset();
         this.validatedClips.clear();
         this.validatedPages.clear();
         this.slotCounts.clear();
@@ -310,22 +311,27 @@ export class PixiRenderer {
       // A rollover also invalidates references in inactive tail rows.
       for (const item of prepared) item.cachedCounter = null;
     }
-    this.pageCursor.reset();
+    const plainLive = indexed && !this.liveFrameChecks && !this.alwaysReuploadGeometry;
+    const reuse = plainLive && this.pageCursor.reuseLive(order, prepared, this.assets);
     let hasClip = false;
     let rootClip: ValidatedClip | null = null;
-    for (let i = 0; i < slotCount; i++) {
-      const item = this.prepareSlot(order[i], i, indexed);
-      if (item.clipPlan) hasClip = true;
-      if (i === 0) rootClip = item.clipPlan;
-      else if (rootClip !== item.clipPlan) rootClip = null;
+    if (!reuse) {
+      this.pageCursor.reset();
+      for (let i = 0; i < slotCount; i++) {
+        const item = this.prepareSlot(order[i], i, indexed);
+        if (item.clipPlan) hasClip = true;
+        if (i === 0) rootClip = item.clipPlan;
+        else if (rootClip !== item.clipPlan) rootClip = null;
+      }
     }
     this.autoPromotedRenderGroup = updateRenderGroup(
       this.root, this.useRenderGroup || hasClip, this.autoPromotedRenderGroup,
     );
     this.rootMask = submitSlots(
       this.root, this, prepared, slotCount, this.regionPool, this.meshPool,
-      this.liveInput, this.livePositionsUnchanged, rootClip, this.rootMask, this.maskPool,
+      this.liveInput, this.livePositionsUnchanged, rootClip, this.rootMask, this.maskPool, reuse,
     );
+    if (plainLive && !reuse && !hasClip) this.pageCursor.rememberLive(prepared, slotCount);
   }
 
   /**
@@ -365,6 +371,7 @@ export class PixiRenderer {
     }
     destroySlotViews(this.regionPool, this.meshPool, this.maskPool, this.textures.regionTextures);
     this.textures.release(this.releasePageSourcesOnDispose);
+    this.pageCursor.reset();
     this.validatedClips.clear();
     this.validatedPages.clear();
     this.slotCounts.clear();

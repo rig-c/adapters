@@ -1,6 +1,7 @@
 import type { LiveAttachment, ModelAssets, PosedFrame, PosedMesh, PosedRegion } from '@rig-c/play';
 import { ColorMatrixFilter, Container, Graphics, Mesh, Sprite, type MeshGeometry } from 'pixi.js';
 import { getPageRefCount, PixiRenderer, readSpriteScreenCorners } from '../src/index.ts';
+import type { PageCursor } from '../src/slot-preparation.ts';
 
 async function image() {
   const page = new Image();
@@ -260,6 +261,45 @@ export async function live(checked: boolean) {
     draw();
     return { rows, retained: positions === child.geometry.positions && child === root.children[0],
       heldUploads: renderer.positionUploadCount - before, uploads: before };
+  } finally { close(); }
+}
+
+export async function fixedLive() {
+  const { root, renderer, cloth, pageImages, close } = await scene();
+  renderer.liveFrameChecks = false;
+  const slot: LiveAttachment = Object.freeze({
+    slot: cloth.slot, slotIndex: 0, attachment: 'quad', skin: null, placeholder: null, region: null,
+    kind: 'mesh', page: 'b', offset: 0, count: 8, pma: false, blend: 'Normal', dark: null, clip: null,
+    uvs: Object.freeze(cloth.uvs), triangles: Object.freeze(cloth.triangles),
+  });
+  const frame = {
+    generation: 0, count: 1, drawOrder: new Int32Array([0]), vertices: new Float64Array(cloth.vertices),
+    tint: new Float64Array(cloth.tint), attachments: Object.freeze([slot]),
+  };
+  const cursor = (renderer as unknown as { pageCursor: PageCursor }).pageCursor;
+  let preparations = 0;
+  const prepare = cursor.prepare.bind(cursor);
+  cursor.prepare = (...args) => { preparations++; prepare(...args); };
+  const draw = () => { frame.generation++; renderer.render(frame); };
+  const { rows, change } = transitions(draw);
+  try {
+    draw();
+    const mesh = root.children[0] as Mesh<MeshGeometry>;
+    const positions = () => Array.from(mesh.geometry.positions);
+    change('moving tail', () => { frame.vertices[7] = 3; }, positions, [0, 0, 0, 8, 8, 8, 8, 3]);
+    change('moving head and tail', () => { frame.vertices[0] = 2; frame.vertices[7] = 4; },
+      positions, [2, 0, 0, 8, 8, 8, 8, 4]);
+    const steady = [preparations, renderer.positionUploadCount];
+    change('live color', () => { frame.tint[0] = 0.5; }, () => mesh.tint, 0x80ffff);
+    change('live topology replacement', () => {
+      frame.attachments = Object.freeze([Object.freeze({ ...slot, triangles: Object.freeze([0, 1, 3]) })]);
+    }, () => Array.from(mesh.geometry.indices), [0, 1, 3]);
+    const replacement = await image();
+    change('live page replacement', () => pageImages.set('b', replacement),
+      () => mesh.texture.source.resource === replacement, true);
+    renderer.alwaysReuploadGeometry = true;
+    draw();
+    return { rows, steady, forced: [preparations, renderer.positionUploadCount] };
   } finally { close(); }
 }
 

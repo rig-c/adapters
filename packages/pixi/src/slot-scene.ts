@@ -1,5 +1,5 @@
 import { Graphics, type Container } from 'pixi.js';
-import type { DrawMesh, DrawRegion } from './live.ts';
+import type { DrawMesh, DrawRegion, NumberSpan } from './live.ts';
 import { drawClipIntoGraphics, type ValidatedClip } from './validation.ts';
 import {
   updateRegionView, updateMeshView, type RegionSlotEntry, type MeshSlotEntry, type PreparedSlotItem,
@@ -44,11 +44,28 @@ function clearMask(view: Container): void {
   inverted.delete(view);
 }
 
+// The reuse preflight established a native source and fixed topology. Keep
+// the moving tail's indexed reads separate from array and proxy access.
+function copyLivePositions(target: Float32Array, span: NumberSpan): boolean {
+  const input = span.source as Float64Array;
+  const offset = span.offset;
+  const count = target.length;
+  for (let i = 0; i < count; i++) {
+    const previous = target[i];
+    target[i] = input[offset + i];
+    if (target[i] === previous) continue;
+    for (let j = i + 1; j < count; j++) target[j] = input[offset + j];
+    return true;
+  }
+  return false;
+}
+
 export function submitSlots(
   root: Container, state: Parameters<typeof updateMeshView>[1],
   prepared: PreparedSlotItem[], count: number,
   regions: Map<string, RegionSlotEntry>, meshes: Map<string, MeshSlotEntry>,
   live: boolean, held: boolean, rootClip: ValidatedClip | null, rootMask: Graphics | null, masks: Graphics[],
+  reuse: boolean,
 ): Graphics | null {
   if (rootClip) {
     rootMask ??= new Graphics();
@@ -60,9 +77,19 @@ export function submitSlots(
   let maskIndex = 0;
   for (let i = 0; i < count; i++) {
     const item = prepared[i];
-    const view = item.kind === 'region'
-      ? updateRegionView(regions, item, item.slot as DrawRegion)
-      : updateMeshView(meshes, state, live, held, item, item.slot as DrawMesh);
+    let view: Container;
+    if (item.kind === 'region') {
+      view = updateRegionView(regions, item, item.slot as DrawRegion);
+    } else if (reuse) {
+      const entry = item.meshEntry!;
+      if (!held && copyLivePositions(entry.positions, (item.slot as DrawMesh).vertices as NumberSpan)) {
+        entry.positionBuffer.update();
+        state.positionUploadCount++;
+      }
+      view = entry.mesh;
+    } else {
+      view = updateMeshView(meshes, state, live, held, item, item.slot as DrawMesh);
+    }
     if (!rootClip && item.clipPlan) {
       const mask = masks[maskIndex++] ??= new Graphics();
       applyMask(view, mask, item.clipPlan);

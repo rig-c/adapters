@@ -67,6 +67,13 @@ for (const checked of [false, true]) {
   });
 }
 
+test('fixed live topology reuses preparation while moving and invalidates on edits', async ({ page }) => {
+  const result = await page.evaluate(() => dirty.fixedLive());
+  verify(result.rows);
+  expect(result.steady).toEqual([1, 3]);
+  expect(result.forced).toEqual([5, 4]);
+});
+
 test('dispose releases the last hold and recreation starts with fresh views', async ({ page }) => {
   const result = await page.evaluate(() => dirty.lifetime());
   expect(result).toEqual({

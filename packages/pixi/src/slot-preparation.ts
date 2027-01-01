@@ -1,7 +1,7 @@
 import { clamp01, isImmutableSpan } from '@rig-c/adapters-shared';
 import type { LiveNumbers, ModelAssets } from '@rig-c/play';
 import { Texture, type BLEND_MODES } from 'pixi.js';
-import { numberSource, numberOffset, numberCount, type DrawClip, type DrawMesh, type DrawSlot } from './live.ts';
+import { numberSource, numberOffset, numberCount, type DrawClip, type DrawMesh, type DrawSlot, type NumberSpan } from './live.ts';
 import { darkMatrixAt, assertFiniteTuple, assertFiniteEvenArray, type ValidatedClip, validateClip } from './validation.ts';
 import type { RendererTextures } from './page-textures.ts';
 import type { MeshSlotEntry, PreparedSlotItem, RegionSlotEntry } from './slot-views.ts';
@@ -80,6 +80,7 @@ export class PageCursor {
   private ph = 0;
   private sourceImage: HTMLImageElement | null = null;
   private sourcePma = false;
+  private reusableCount = 0;
 
   constructor(
     private readonly textures: RendererTextures,
@@ -90,7 +91,53 @@ export class PageCursor {
   ) {}
 
   reset(): void {
+    this.reusableCount = 0;
     this.pageImage = this.sourceImage = null;
+  }
+
+  // Only arm after the entire order was submitted. Never carry a checked
+  // lease or a mutable array across draws as proof of static geometry.
+  rememberLive(items: SlotItem[], count: number): void {
+    for (let i = 0; i < count; i++) {
+      const slot = items[i].slot;
+      if (slot.page !== this.pageName || slot.pma !== this.sourcePma ||
+          slot.clip !== undefined || slot.dark !== undefined || !isImmutableSpan(slot.uvs, false) ||
+          (slot.kind === 'mesh' && !isImmutableSpan(slot.triangles, false))) return;
+    }
+    this.reusableCount = count;
+  }
+
+  // LiveDrawViews refills its pooled rows in place. Compare each translated
+  // field against the committed view or scalar cache, never the old row's
+  // contents. Equal names at every ordinal also preserve duplicate keys.
+  reuseLive(order: readonly DrawSlot[], items: SlotItem[], assets: ModelAssets): boolean {
+    const image = this.pageImage;
+    if (!image || !order.length || order.length !== this.reusableCount ||
+        assets.pageImages.get(this.pageName) !== image ||
+        (image.naturalWidth || image.width) !== this.pw || (image.naturalHeight || image.height) !== this.ph) return false;
+    for (let i = 0; i < order.length; i++) {
+      const slot = order[i];
+      const item = items[i];
+      if (item.slot !== slot || item.cachedSlotName !== slot.slot || item.kind !== slot.kind ||
+          slot.page !== this.pageName || slot.pma !== this.sourcePma ||
+          slot.clip !== undefined || slot.dark !== undefined || blendPixiMode(slot.blend) !== item.blendMode ||
+          item.texture.destroyed || item.texture.source.destroyed || item.texture.source.resource !== image) return false;
+      const tint = slot.tint as NumberSpan;
+      const t = tint.source, j = tint.offset;
+      if (t[j] !== item.r || t[j + 1] !== item.g || t[j + 2] !== item.b || t[j + 3] !== item.a) return false;
+      if (slot.kind === 'mesh') {
+        const entry = item.meshEntry!;
+        const vertices = slot.vertices as NumberSpan;
+        if (entry.uvsRef !== slot.uvs || entry.trianglesRef !== slot.triangles ||
+            entry.positions.length !== vertices.count || !(vertices.source instanceof Float64Array)) return false;
+        const mesh = entry.mesh;
+        if (mesh.texture !== item.texture || mesh.label !== slot.slot || mesh.tint !== item.color ||
+            mesh.alpha !== item.alpha || mesh.blendMode !== item.blendMode) return false;
+      } else if (item.regionEntry!.uvsRef !== slot.uvs) return false;
+    }
+    // Another renderer may have retagged the shared page since the last draw.
+    this.textures.sourceFor(image, this.sourcePma);
+    return true;
   }
 
   prepare(
