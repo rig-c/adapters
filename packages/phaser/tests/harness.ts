@@ -5,7 +5,7 @@ import * as dirtyHarness from './dirty-probe.ts';
 import { CanvasRenderer, RigPlayer, type ModelAssets, type PosedFrame, type PosedRegion } from '@rig-c/play';
 import Phaser from 'phaser';
 import { BLEND_PHASER, PhaserRenderer, type PhaserRegionView, readRegionScreenCorners, tintToPhaser } from '../src/index.ts';
-import { assetsFor, gameFor, composite } from './host.ts';
+import { assetsFor, gameFor, composite, blendFactors } from './host.ts';
 
 export { assetsFor, gameFor, composite } from './host.ts';
 
@@ -27,13 +27,6 @@ function views(root: Phaser.GameObjects.Container): PhaserRegionView[] {
   return root.list.filter((child) => child instanceof Phaser.GameObjects.Mesh2D).map((child) => {
     return child as PhaserRegionView;
   });
-}
-
-function blendFactors(renderer: Phaser.Renderer.WebGL.WebGLRenderer, index: number | string): number[] {
-  if (typeof index !== 'number') throw new Error(`HARNESS_BLEND: expected numeric native blend index, found ${index}`);
-  const factors = renderer.blendModes[index]?.func;
-  if (!factors) throw new Error(`HARNESS_BLEND: native blend ${index} has no factors`);
-  return [...factors];
 }
 
 async function storageProbe() {

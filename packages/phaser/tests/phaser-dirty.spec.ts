@@ -85,6 +85,7 @@ test('Phaser held frames skip redundant native setters, placement and uploads', 
   const normal = await page.evaluate(() => window.phaserDirtyHarness.heldDirtyProbe(false));
   exactStages([{ label: 'held frame', ...normal }]);
   expect(normal.retained).toBe(true);
+  expect(normal.missingBlend).toMatch(/HARNESS_BLEND: native blend \d+ has no factors/);
   expect(normal.calls).toEqual({ alpha: 0, blend: 0, placement: 0, position: 0, uv: 0, index: 0 });
 
   const forced = await page.evaluate(() => window.phaserDirtyHarness.heldDirtyProbe(true));

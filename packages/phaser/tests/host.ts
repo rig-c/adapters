@@ -21,6 +21,13 @@ export function gameFor(): Promise<{ game: Phaser.Game; scene: Phaser.Scene }> {
   });
 }
 
+export function blendFactors(renderer: Phaser.Renderer.WebGL.WebGLRenderer, index: number | string): number[] {
+  if (typeof index !== 'number') throw new Error(`HARNESS_BLEND: expected numeric native blend index, found ${index}`);
+  const factors = renderer.blendModes[index]?.func;
+  if (!factors) throw new Error(`HARNESS_BLEND: native blend ${index} has no factors (expected a native blend factor array)`);
+  return [...factors];
+}
+
 export function composite(canvas: HTMLCanvasElement): string {
   const target = document.createElement('canvas'); target.width = canvas.width; target.height = canvas.height;
   const ctx = target.getContext('2d'); if (!ctx) throw new Error('HARNESS_CONTEXT: 2d context absent');

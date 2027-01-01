@@ -1,7 +1,7 @@
 import Phaser from 'phaser';
 import type { BlendMode, LiveAttachment, LiveFrame, PosedClip, PosedFrame, PosedMesh, PosedRegion, PosedSlot } from '@rig-c/play';
 import { PhaserRenderer, getPhaserLivePageTextureCount, getPhaserPageRefCount, getPhaserPageTexture, readMeshScreenVertices, type PhaserRegionView } from '../src/index.ts';
-import { assetsFor, gameFor } from './host.ts';
+import { assetsFor, blendFactors, gameFor } from './host.ts';
 
 const ORIGIN = 20;
 const QUAD = [0, 0, 0, -64, 64, -64, 64, 0];
@@ -60,7 +60,7 @@ function nativeRows(host: Host) {
     dark: [...view.slotDark],
     tint: view.tint,
     alpha: view.alpha,
-    blend: Array.from(host.native.blendModes[Number(view.blendMode)].func),
+    blend: blendFactors(host.native, view.blendMode),
     page: [...host.assets.pageImages].find(([, image]) =>
       getPhaserPageTexture(host.native, image, !view.texture.source[0].glTexture!.pma) === view.texture)?.[0],
     uploadPma: view.texture.source[0].glTexture!.pma,
@@ -420,7 +420,9 @@ export async function heldDirtyProbe(alwaysUpload: boolean) {
       renderer.render(frame);
       renderingFrame = false;
       step();
-      return { calls, retained: first === views()[0] && first.slotBuffers === buffers, ...readCurrent(host, frame.order) };
+      const missing = host.native.blendModes.length;
+      const missingBlend = refusal(() => blendFactors(host.native, missing));
+      return { calls, missingBlend, retained: first === views()[0] && first.slotBuffers === buffers, ...readCurrent(host, frame.order) };
     } finally {
       first.setAlpha = originals.alpha;
       first.setBlendMode = originals.blend;
