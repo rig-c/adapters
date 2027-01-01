@@ -1,4 +1,4 @@
-import { CanvasRenderer, RigPlayer, loadModel, type PosedFrame, type PosedSlot } from '@rig-c/play';
+import { CanvasRenderer, RigPlayer, loadModel, type PosedFrame, type PosedMesh, type PosedSlot } from '@rig-c/play';
 import { RetainedRuntimeFrame } from '@rig-c/adapters-shared';
 import { fixtureModelUrl } from '@rig-c/adapters-shared/fixtures';
 import { Group, Mesh, MeshBasicMaterial, OrthographicCamera, PlaneGeometry, Scene, WebGLRenderer } from 'three';
@@ -150,13 +150,13 @@ export async function refusals() {
 }
 
 /** Same-count index transition and changing vertex capacities must not retain old native buffers. */
-export async function bufferBoundary() {
+export async function bufferBoundary(mutateIndices = false) {
   const { assets, frame } = await posed('glow', undefined, 0), original = frame.order[0];
   const canvas = document.createElement('canvas'); canvas.width = canvas.height = 8; const ctx = canvas.getContext('2d')!; ctx.fillStyle = 'white'; ctx.fillRect(0, 0, 8, 8);
   const image = new Image(); image.src = canvas.toDataURL(); await image.decode();
   const renderer = host(120, 120), root = new Group(), scene = new Scene(); scene.add(root); const camera = new OrthographicCamera(0, 120, 120, 0, 0.1, 2000); camera.position.z = 1000;
   const draw = new ThreeRenderer(root, { ...assets, pageImages: new Map([['boundary', image]]) }, renderer), observed = observe(renderer);
-  const mesh = (count: number, index: number): PosedSlot => {
+  const mesh = (count: number, index: number): PosedMesh => {
     const vertices = new Array<number>(count * 2).fill(0), uvs = new Array<number>(count * 2).fill(0.5);
     vertices[0] = vertices[1] = 20; vertices[2] = 100; vertices[3] = 20; vertices[index * 2] = 20; vertices[index * 2 + 1] = 100;
     return { ...original, kind: 'mesh', slot: 'boundary', page: 'boundary', vertices, uvs, triangles: [0, 1, index], sequence: 0, pma: false, blend: 'Normal', tint: [1, 1, 1, 1], dark: undefined, clip: undefined };
@@ -165,7 +165,16 @@ export async function bufferBoundary() {
   try {
     // Keep vertex count and index count fixed: only the final index crosses Three's restart boundary.
     const low = mesh(65536, 2); draw.render({ order: [low] }); renderer.render(scene, camera); const initialType = views(root)[0].geometry.getIndex()!.array.constructor.name;
-    const high = mesh(65536, 65535); draw.render({ order: [high] }); renderer.render(scene, camera);
+    const high = mutateIndices ? low : mesh(65536, 65535);
+    if (mutateIndices) {
+      // Make the old triangle degenerate so a stale index also fails the pixel sample.
+      low.vertices[4] = low.vertices[0];
+      low.vertices[5] = low.vertices[1];
+      low.vertices[65535 * 2] = 20;
+      low.vertices[65535 * 2 + 1] = 100;
+      low.triangles[2] = 65535;
+    }
+    draw.render({ order: [high] }); renderer.render(scene, camera);
     const index = views(root)[0].geometry.getIndex()!, transition = { initialType, finalType: index.array.constructor.name, lastIndex: index.getX(2), pixel: pixels() };
     for (const count of [3, 19, 4, 37, 3, 65536, 4]) { draw.render({ order: [mesh(count, count - 1)] }); renderer.render(scene, camera); }
     const active = observed.read(); draw.dispose(); const destroyed = observed.read();

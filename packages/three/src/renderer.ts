@@ -1,7 +1,7 @@
 import { type DrawSlot, LiveDrawViews, RetainedRuntimeFrame } from '@rig-c/adapters-shared';
 import type { LiveFrame, ModelAssets, PosedFrame, PosedSlot } from '@rig-c/play';
 import type { Group, ShaderMaterial, Texture, WebGLRenderer } from 'three';
-import { createEntry, updateEntry, type Entry, type ThreeSlotMesh } from './mesh.ts';
+import { createEntry, updateEntry, type Entry } from './mesh.ts';
 import { getLivePageTextureCount, getSharedPageTexture, pagePma, releasePage, retainMaterial } from './pages.ts';
 import { prepare, type Prepared } from './prepare.ts';
 
@@ -19,6 +19,8 @@ export class ThreeRenderer {
   releasePageTexturesOnDispose = true;
   private disposed = false;
   private readonly pool = new Map<string, Entry>();
+  private readonly rows: Prepared[] = [];
+  private activeCount = 0;
   private readonly materials = new Map<HTMLImageElement, ShaderMaterial>();
   private readonly retained = new Set<HTMLImageElement>();
   private readonly liveViews = new LiveDrawViews('ThreeRenderer');
@@ -68,44 +70,73 @@ export class ThreeRenderer {
     }
   }
   private renderOrder(order: readonly (PosedSlot | DrawSlot)[], indexed: boolean): void {
-    // Validate the complete frame, including cross-slot page conventions, before any allocation or scene mutation.
-    const occurrences = new Map<string, number>();
-    const prepared = order.map((s) => {
-      const slotName = typeof s?.slot === 'string' && s.slot.length > 0 ? s.slot : '<unnamed>';
-      const occurrence = occurrences.get(slotName) ?? 0; occurrences.set(slotName, occurrence + 1);
-      const key = `${slotName}\0${occurrence}`;
-      const prior = this.alwaysReuploadGeometry ? undefined : this.pool.get(key);
-      return prepare(s, key, indexed, this.assets, this.host.capabilities.maxTextureSize, prior && {
-        vertexCount: prior.mesh.geometry.getAttribute('position')?.count, uvs: prior.uvs, indices: prior.indices,
-      });
-    });
-    const conventions = new Map<HTMLImageElement, boolean>();
-    for (const item of prepared) {
-      const pma = conventions.get(item.image) ?? pagePma(item.image);
-      if (pma !== undefined && pma !== item.slot.pma) throw new Error(`ThreeRenderer: slot "${item.slot.slot}" page "${item.slot.page}" pma=${item.slot.pma} conflicts with retained pma=${pma} (expected one convention per page image)`);
-      conventions.set(item.image, item.slot.pma);
+    // Only reuse occurrence keys if the complete ordered name sequence matches.
+    // A failed preparation discards the scratch rows, never the accepted meshes.
+    const rows = this.rows;
+    const count = order.length;
+    let stable = rows.length === count;
+    for (let i = 0; stable && i < count; i++) stable = rows[i].name === order[i]?.slot;
+    const occurrences = stable ? null : new Map<string, number>();
+    const capacity = this.host.capabilities.maxTextureSize;
+    try {
+      for (let i = 0; i < count; i++) {
+        const slot = order[i], row = rows[i];
+        let key: string, prior: Entry | undefined;
+        if (occurrences) {
+          const name = slot?.slot ?? '<unnamed>';
+          const occurrence = occurrences.get(name) ?? 0;
+          occurrences.set(name, occurrence + 1);
+          key = `${name}\0${occurrence}`;
+          prior = this.pool.get(key);
+        } else {
+          key = row.key;
+          prior = row.entry;
+        }
+        rows[i] = prepare(slot, key, indexed, this.assets, capacity, prior, this.alwaysReuploadGeometry, row);
+      }
+      rows.length = count;
+      // Only pages without a retained convention need a temporary map.
+      let conventions: Map<HTMLImageElement, boolean> | undefined;
+      for (let i = 0; i < count; i++) {
+        const { image, slot } = rows[i];
+        const pma = pagePma(image) ?? conventions?.get(image);
+        if (pma === undefined) (conventions ??= new Map()).set(image, slot.pma);
+        else if (pma !== slot.pma) throw new Error(`ThreeRenderer: slot "${slot.slot}" page "${slot.page}" pma=${slot.pma} conflicts with retained pma=${pma} (expected one convention per page image)`);
+      }
+    } catch (error) {
+      rows.length = 0;
+      throw error;
     }
-    const active: ThreeSlotMesh[] = [];
-    prepared.forEach((item, index) => {
-      const { key } = item;
-      let entry = this.pool.get(key);
+
+    const children = this.root.children, start = children.length - count;
+    let placed = this.activeCount === count && start >= 0;
+    this.activeCount = -1; // A host exception must force a fresh placement.
+    for (let i = 0; i < count; i++) {
+      const item = rows[i];
+      const material = this.material(item);
+      let entry = item.entry;
       if (!entry) {
-        entry = createEntry(item, this.material(item));
-        this.pool.set(key, entry);
+        entry = createEntry(item, material);
+        this.pool.set(item.key, entry);
+        item.entry = entry;
       }
       const { mesh } = entry;
       updateEntry(entry, item, indexed, this);
-      mesh.material = this.material(item); mesh.renderOrder = index;
-      active.push(mesh);
-    });
-    // Remove only our display objects; application-owned siblings survive.
-    for (const entry of this.pool.values()) if (entry.mesh.parent === this.root) this.root.remove(entry.mesh);
-    for (const mesh of active) this.root.add(mesh);
+      if (mesh.material !== material) mesh.material = material;
+      if (mesh.renderOrder !== i) mesh.renderOrder = i;
+      if (children[start + i] !== mesh || mesh.parent !== this.root) placed = false;
+    }
+    // Leave application-owned siblings in place. Avoid remove/add events on a held order.
+    if (!placed) {
+      for (const { mesh } of this.pool.values()) if (mesh.parent === this.root) this.root.remove(mesh);
+      for (let i = 0; i < count; i++) this.root.add(rows[i].entry!.mesh);
+    }
+    this.activeCount = count;
   }
   dispose(): void {
     if (this.disposed) return; this.disposed = true;
     for (const e of this.pool.values()) { e.mesh.removeFromParent(); e.mesh.geometry.dispose(); e.polygon?.dispose(); }
-    this.pool.clear();
+    this.pool.clear(); this.rows.length = 0; this.hasRetained = false; this.accepted = null;
     for (const material of this.materials.values()) material.dispose(); this.materials.clear();
     if (this.releasePageTexturesOnDispose) for (const image of this.retained) releasePage(image, this);
     this.retained.clear();
