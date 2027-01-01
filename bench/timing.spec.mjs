@@ -3,6 +3,8 @@ import { test, expect } from '@playwright/test';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { assertBoundary } from './timing-guards.mjs';
+import { installTimingTrace, trace } from './timing-trace.mjs';
 import { parseTimingProtocol, parseTimingProtocolArgs, assertTimingProtocolRows, timingProtocolDescription } from './timing-protocol.ts';
 import {
   BENCH_CHROMIUM_ARGS,
@@ -17,85 +19,14 @@ import {
   prepareCompareBundle,
 } from '../scripts/bench.mjs';
 
-function assertBoundary(events, frames, complete) {
-  const clocks = events.flatMap((event, index) => event === 'now' ? [index] : []);
-  if (clocks.length !== frames * 3) {
-    throw new Error(`BENCH_TIMING_BOUNDARY: expected ${frames * 3} timestamps, found ${clocks.length}: ${events}`);
-  }
-  for (let frame = 0; frame < frames; frame++) {
-    const [start, split, end] = clocks.slice(frame * 3, frame * 3 + 3);
-    const pose = events.slice(start + 1, split);
-    const draw = events.slice(split + 1, end);
-    const finishes = draw.filter((event) => event === 'finish').length;
-    if (pose.includes('finish') || !draw.includes('draw') || finishes !== Number(complete) ||
-        (complete && draw.at(-1) !== 'finish')) {
-      throw new Error(`BENCH_TIMING_BOUNDARY: frame ${frame} pose=${pose} draw=${draw}; expected finish=${Number(complete)} after draw and before timestamp`);
-    }
-  }
-}
-
-async function trace(page, arm, protocol, repro, mutant = 'none') {
-  if (mutant !== 'none') {
-    await page.route('**/bench/main.ts', async (route) => {
-      const response = await route.fetch();
-      let body = await response.text();
-      const boundary = /if \(timingProtocol === ["']gpu-complete-v2["']\) gl\.finish\(\);/g;
-      // Both repro passes now share runPreparedFrames and its one completion boundary.
-      expect(body.match(boundary)?.length).toBe(1);
-      body = body.replace(boundary, '/* completion boundary removed */');
-      if (mutant === 'batch-only') {
-        body = body.replace('return summarizeFrameBatch(prepared, times,', 'gl.finish(); return summarizeFrameBatch(prepared, times,');
-      }
-      await route.fulfill({ response, body });
-    });
-  }
-  await page.addInitScript(() => {
-    window.__timingEvents = [];
-    window.__captureTiming = false;
-    const now = performance.now.bind(performance);
-    Object.defineProperty(performance, 'now', { configurable: true, value() {
-      const caller = new Error().stack?.split('\n')[2] ?? '';
-      if (window.__captureTiming && /\b(runPreparedFrames|collectPreparedRuns)\b/.test(caller)) {
-        window.__timingEvents.push('now');
-      }
-      return now();
-    } });
-    for (const proto of [WebGLRenderingContext.prototype, WebGL2RenderingContext.prototype]) {
-      for (const name of ['finish', 'drawElements', 'drawArrays', 'drawElementsInstanced', 'drawArraysInstanced']) {
-        if (typeof proto[name] !== 'function') continue;
-        const original = proto[name];
-        proto[name] = function (...args) {
-          const result = original.apply(this, args);
-          if (window.__captureTiming) window.__timingEvents.push(name === 'finish' ? 'finish' : 'draw');
-          return result;
-        };
-      }
-    }
-  });
-  await page.goto('/bench/index.html');
-  await page.waitForFunction(() => Boolean(window.__rigBench));
-  return page.evaluate(async ({ arm, protocol, repro }) => {
-    const bench = window.__rigBench;
-    await bench.prepareBenchmarkStage('spineboy', arm, 1, 2);
-    window.__captureTiming = true;
-    try {
-      const rows = repro
-        ? await bench.collectPreparedRuns(1, 3, true, protocol)
-        : await bench.collectPreparedRuns(1, 3, false, protocol);
-      return { events: window.__timingEvents, rows };
-    } finally {
-      window.__captureTiming = false;
-      await bench.disposePreparedStage();
-    }
-  }, { arm, protocol, repro });
-}
-
 for (const arm of ['spine-pixi-v8', 'rig-c-pixi']) {
   for (const repro of [false, true]) {
     for (const protocol of ['gpu-complete-v2', 'cpu-submit-v1']) {
       test(`${arm} repro=${repro} ${protocol} actual GL boundary`, async ({ page }) => {
         const { events, rows } = await trace(page, arm, protocol, repro);
-        assertBoundary(events, repro ? 6 : 3, protocol === 'gpu-complete-v2');
+        assertBoundary(events, repro ? 6 : 3, protocol === 'gpu-complete-v2', 3);
+        expect(rows.set1).toHaveLength(1);
+        expect(rows.set2).toHaveLength(repro ? 1 : 0);
         assertTimingProtocolRows(protocol, [...rows.set1, ...rows.set2]);
         // v2 drains warm-up work before the first timestamp, outside samples.
         if (protocol === 'gpu-complete-v2') expect(events.indexOf('finish')).toBeLessThan(events.indexOf('now'));
@@ -104,7 +35,12 @@ for (const arm of ['spine-pixi-v8', 'rig-c-pixi']) {
     for (const mutant of ['missing', 'batch-only']) {
       test(`${arm} repro=${repro} catches ${mutant} completion mutant`, async ({ page }) => {
         const { events } = await trace(page, arm, 'gpu-complete-v2', repro, mutant);
-        expect(() => assertBoundary(events, repro ? 6 : 3, true)).toThrow(/BENCH_TIMING_BOUNDARY: frame/);
+        // The collector drains once after all passes. The batch mutant adds its own drain.
+        expect(events.slice(events.lastIndexOf('now') + 1)).toEqual(
+          mutant === 'batch-only' ? ['finish', 'finish'] : ['finish'],
+        );
+        expect(() => assertBoundary(events, repro ? 6 : 3, true, 3))
+          .toThrow(/BENCH_TIMING_BOUNDARY: frame 0 pose= draw=draw(?:,draw)*; expected finish=1/);
       });
     }
   }
@@ -570,36 +506,32 @@ for (const mutant of ['none', 'missing-finish', 'fixed-order']) {
       }
       await route.fulfill({ response, body });
     });
-    await page.addInitScript(() => {
-      window.__sameEvents = [];
-      const now = performance.now.bind(performance);
-      Object.defineProperty(performance, 'now', { value() {
-        const caller = new Error().stack?.split('\n')[2] ?? '';
-        if (/\brunSameFramePair\b/.test(caller)) window.__sameEvents.push('now');
-        return now();
-      } });
-      const finish = WebGL2RenderingContext.prototype.finish;
-      WebGL2RenderingContext.prototype.finish = function () { window.__sameEvents.push('finish'); return finish.call(this); };
-      const get = WebGL2RenderingContext.prototype.getExtension;
-      WebGL2RenderingContext.prototype.getExtension = function (name) { return name === 'EXT_disjoint_timer_query_webgl2' ? null : get.call(this, name); };
-    });
+    await installTimingTrace(page, 'shared');
     await page.goto('/bench/index.html');
     await page.waitForFunction(() => Boolean(window.__rigBench));
     const { row, events } = await page.evaluate(async () => {
       const row = await window.__rigBench.runSameFramePair('spineboy', ['spine-pixi-v8','rig-c-pixi'], 1, { warmupFrames: 0, measuredFrames: 2 });
-      return { row, events: window.__sameEvents };
+      return { row, events: window.__timingEvents };
     });
-    const check = () => {
-      expect(row.frames.map(f => f.order)).toEqual([row.arms, [...row.arms].reverse()]);
-      const clocks = events.flatMap((e, i) => e === 'now' ? [i] : []);
-      expect(clocks).toHaveLength(16);
+    const orders = row.frames.map(f => f.order);
+    const checkOrder = () => expect(orders).toEqual([row.arms, [...row.arms].reverse()]);
+    const clocks = events.flatMap((e, i) => e === 'now' ? [i] : []);
+    expect(clocks).toHaveLength(16);
+    const checkCompletion = () => {
       for (let frame = 0; frame < 2; frame++) {
         const start = clocks[frame * 8], end = clocks[frame * 8 + 7];
         expect(events.slice(start + 1, end).filter(e => e === 'finish')).toHaveLength(1);
         expect(events[end - 1]).toBe('finish');
       }
     };
-    if (mutant === 'none') check(); else expect(check).toThrow();
+    if (mutant === 'fixed-order') {
+      expect(orders).toEqual([row.arms, row.arms]);
+      expect(checkOrder).toThrow();
+    } else checkOrder();
+    if (mutant === 'missing-finish') {
+      expect(events.slice(clocks[0], clocks.at(-1))).not.toContain('finish');
+      expect(checkCompletion).toThrow();
+    } else checkCompletion();
   });
 }
 
@@ -643,27 +575,17 @@ test('isolated pairs finish each original-viewport arm; missing completion is de
         expect(code.split(needle).length).toBe(2);
         await route.fulfill({response,body:code.replace(needle,'        /* completion defect control */')});
       });
-      await page.addInitScript(()=>{
-        window.__isolatedEvents=[];
-        const now=performance.now.bind(performance);
-        Object.defineProperty(performance,'now',{configurable:true,value(){
-          if(/\brunIsolatedCompletionPair\b/.test(new Error().stack?.split('\n')[2]??'')) window.__isolatedEvents.push('now');
-          return now();
-        }});
-        for(const proto of [WebGLRenderingContext.prototype,WebGL2RenderingContext.prototype]) {
-          const finish=proto.finish;
-          proto.finish=function(){window.__isolatedEvents.push('finish');return finish.call(this);};
-        }
-      });
+      await installTimingTrace(page, 'isolated');
       await page.goto('/bench/index.html');await page.waitForFunction(()=>Boolean(window.__rigBench));
       const {result,events}=await page.evaluate(async()=>{
         const result=await window.__rigBench.runIsolatedCompletionPair('raptor',['spine-pixi-v8','rig-c-pixi'],1,0,2);
-        return {result,events:window.__isolatedEvents};
+        return {result,events:window.__timingEvents};
       });
       expect(result.viewport).toEqual({width:900,height:640});
       expect(result.frames.map(f=>f.order)).toEqual([['spine-pixi-v8','rig-c-pixi'],['rig-c-pixi','spine-pixi-v8']]);
       const clocks=events.flatMap((e,i)=>e==='now'?[i]:[]);expect(clocks).toHaveLength(16);
       for(let i=0;i<clocks.length;i+=4) {
+        expect(events.slice(clocks[i], clocks[i+2])).not.toContain('finish');
         const finishes=events.slice(clocks[i+2]+1,clocks[i+3]).filter(e=>e==='finish');
         expect(finishes.length).toBe(mutant?0:1);
       }

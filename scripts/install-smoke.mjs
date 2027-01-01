@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from '@playwright/test';
 import { createServer } from 'vite';
+import { listenSmokeServer } from './install-smoke-server.mjs';
 import { packListing, publishable, root, run } from './workspaces.mjs';
 
 const SPEC_PATTERN = /^(@[a-z0-9._-]+\/[a-z0-9._-]+|[a-z0-9._-]+)@((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)$/;
@@ -156,8 +157,7 @@ export async function runInstallSmoke(argv = process.argv.slice(2)) {
       writeFileSync(join(consumer, 'type-smoke.ts'), `import type { ${names.join(', ')} } from '${pkg.name}';\n`);
       run('bun', [join(root, 'node_modules/typescript/bin/tsc'), '--noEmit', '--strict', '--skipLibCheck', '--target', 'ES2022', '--module', 'ESNext', '--moduleResolution', 'bundler', '--lib', 'ES2022,DOM', 'type-smoke.ts'], { cwd: consumer });
       server = await createServer({ configFile: false, root: consumer, server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' });
-      await server.listen();
-      const address = server.httpServer.address();
+      const address = await listenSmokeServer(server);
       browser = await chromium.launch({ args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
       const page = await browser.newPage();
       await page.goto(`http://127.0.0.1:${address.port}`);

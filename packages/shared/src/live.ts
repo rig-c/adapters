@@ -29,6 +29,23 @@ export function numberCount(value: DrawNumbers): number { return value instanceo
 
 interface Row { slot: DrawSlot; points: NumberSpan; tint: NumberSpan; identity: number; cert: CertifiedSlot | null }
 
+function leaseGeneration(frame: LiveFrame, owner: string, expected?: number): number {
+  const generation = frame.generation; // Play's checked leases throw here, including on colour-only invalidation.
+  if (!Number.isSafeInteger(generation) || generation < 0) {
+    throw new Error(`${owner}: live frame generation=${generation} needs a nonnegative safe integer`);
+  }
+  if (expected !== undefined && generation !== expected) {
+    throw new Error(`${owner}: LIVE_FRAME_STALE: live frame generation=${generation} needs borrowed generation ${expected}`);
+  }
+  return generation;
+}
+
+function certifiedAt(table: ReadonlyArray<CertifiedSlot | null>, index: number, vertices: number, tint: number): CertifiedSlot | null {
+  if (!Number.isInteger(index) || index < 0 || index >= table.length) return null;
+  const cert = table[index];
+  return cert?.plainNullDarkClip && cert.minVerticesLength <= vertices && cert.minTintLength <= tint ? cert : null;
+}
+
 /** Pooled draw views. All lease references are dropped at the end of render(). */
 export class LiveDrawViews {
   readonly order: DrawSlot[] = [];
@@ -42,9 +59,9 @@ export class LiveDrawViews {
   constructor(private readonly owner = 'PixiRenderer') {}
 
   read(frame: LiveFrame): readonly DrawSlot[] {
-    void frame.generation; // Checked stale leases refuse before scene mutation.
-    const { drawOrder, vertices, tint, count, attachments } = frame;
     const owner = this.owner;
+    const generation = leaseGeneration(frame, owner);
+    const { drawOrder, vertices, tint, count, attachments } = frame;
     const certTable =
       isPlainTypedArray(drawOrder) &&
       isPlainTypedArray(vertices) &&
@@ -57,9 +74,8 @@ export class LiveDrawViews {
     const tintLength = tint.length;
     for (let i = 0; i < count; i++) {
       if (certTable !== null) {
-        const idx = drawOrder[i];
-        const cert = idx >= 0 && idx < certTable.length ? certTable[idx] : null;
-        if (cert !== null && cert.plainNullDarkClip && cert.minVerticesLength <= verticesLength && cert.minTintLength <= tintLength) {
+        const cert = certifiedAt(certTable, drawOrder[i], verticesLength, tintLength);
+        if (cert !== null) {
           let row = this.rows[i];
           if (!row || row.slot.kind !== cert.kind || row.points.count !== cert.count) {
             const points = new NumberSpan(cert.count);
@@ -136,6 +152,7 @@ export class LiveDrawViews {
       this.order[i] = slot;
       if (i >= this.activeCount) this.activeCount = i + 1;
     }
+    leaseGeneration(frame, owner, generation);
     this.order.length = count;
     return this.order;
   }
@@ -197,14 +214,14 @@ interface SavedRow {
 
 /** Only actual typed arrays take the native-copy path; checked proxies stay indexed. */
 function copyNumbers(target: Float64Array, source: LiveNumbers): void {
-  if (ArrayBuffer.isView(source) && source instanceof Float64Array) {
+  if (ArrayBuffer.isView(source)) {
     target.set(source);
   } else {
     for (let i = 0; i < target.length; i++) target[i] = source[i];
   }
 }
 
-function savedNumbers(source: Float64Array, offset: number, count: number): number[] {
+function savedNumbers(source: LiveNumbers, offset = 0, count = source.length): number[] {
   const result = new Array<number>(count);
   for (let i = 0; i < count; i++) result[i] = source[offset + i];
   return result;
@@ -217,7 +234,12 @@ export class RetainedRuntimeFrame {
   private readonly templates = new WeakMap<LiveAttachment, Template>();
   private readonly fastTemplates = new WeakMap<readonly LiveAttachment[], Array<PosedSlot | undefined>>();
   private readonly checkedTemplates = new Map<string, Template>();
-  private readonly rows: SavedRow[] = [];
+  private rows: SavedRow[] = [];
+  // Fallback reads and snapshot seeds can run user code or invalidate a lease.
+  // Stage in reusable storage until the final generation check succeeds.
+  private pendingRows: SavedRow[] = [];
+  private pendingVertices = new Float64Array(0);
+  private pendingTint = new Float64Array(0);
   private orderIndices = new Int32Array(0);
   private fastSlots: Array<PosedSlot | undefined> | null = null;
   private fastCerts: ReadonlyArray<CertifiedSlot | null> | null = null;
@@ -230,6 +252,7 @@ export class RetainedRuntimeFrame {
   constructor(private readonly owner = 'PixiRig') {}
 
   capture(frame: LiveFrame, seed?: () => PosedFrame): void {
+    const generation = leaseGeneration(frame, this.owner);
     let snapshot: PosedFrame | null = null;
     const { count, attachments, drawOrder, vertices, tint } = frame;
     const plainBuffers = isPlainTypedArray(drawOrder) && isPlainTypedArray(vertices) && isPlainTypedArray(tint);
@@ -239,55 +262,52 @@ export class RetainedRuntimeFrame {
         : null;
     let slotsTable = certTable !== null ? this.fastTemplates.get(attachments) : undefined;
 
-    if (!this.liveFrameChecks && certTable !== null && slotsTable !== undefined) {
+    // A mixed table can leave the fast path partway through the draw.
+    // The certified prefix has already passed its active span checks.
+    let validated = 0;
+    if (certTable !== null && slotsTable !== undefined) {
       const verticesLength = vertices.length;
       const tintLength = tint.length;
-      let allFast = true;
-      for (let i = 0; i < count; i++) {
-        const idx = drawOrder[i];
-        const cert = idx >= 0 && idx < certTable.length ? certTable[idx] : null;
-        if (
-          cert === null ||
-          !cert.plainNullDarkClip ||
-          cert.minVerticesLength > verticesLength ||
-          cert.minTintLength > tintLength ||
-          slotsTable[idx] === undefined
-        ) {
-          allFast = false;
-          break;
-        }
+      for (; validated < count; validated++) {
+        const idx = drawOrder[validated];
+        const cert = certifiedAt(certTable, idx, verticesLength, tintLength);
+        if (cert === null || slotsTable[idx] === undefined) break;
+        if (this.liveFrameChecks) checkRetained(frame, cert.attachment, this.owner);
       }
-      if (allFast) {
+      if (validated === count) {
+        leaseGeneration(frame, this.owner, generation);
         if (this.vertices.length !== vertices.length) this.vertices = new Float64Array(vertices.length);
         if (this.tint.length !== tint.length) this.tint = new Float64Array(tint.length);
         copyNumbers(this.vertices, vertices);
         copyNumbers(this.tint, tint);
         if (this.orderIndices.length < count) this.orderIndices = new Int32Array(Math.max(count, drawOrder.length));
-        for (let i = 0; i < count; i++) this.orderIndices[i] = drawOrder[i];
+        if (count === drawOrder.length) this.orderIndices.set(drawOrder);
+        else for (let i = 0; i < count; i++) this.orderIndices[i] = drawOrder[i];
         this.fastSlots = slotsTable;
         this.fastCerts = certTable;
         this.count = count;
-        this.generation = frame.generation;
+        this.generation = generation;
         this.retained = null;
         return;
       }
     }
 
-    this.fastSlots = null;
-    this.fastCerts = null;
-    // Validate before touching the last draw, even when capture is called directly.
-    checkFrame(frame, this.owner);
+    if (certTable === null) checkFrame(frame, this.owner);
     if (this.liveFrameChecks) {
-      for (let i = 0; i < count; i++) checkRetained(frame, attachmentAt(frame, i, this.owner), this.owner);
+      for (let i = validated; i < count; i++) checkRetained(frame, attachmentAt(frame, i, this.owner), this.owner);
     } else {
-      for (let i = 0; i < count; i++) checkRetainedStructural(attachmentAt(frame, i, this.owner), this.owner);
+      for (let i = validated; i < count; i++) checkRetainedStructural(attachmentAt(frame, i, this.owner), this.owner);
     }
-    // One owned copy per buffer avoids transient views for every drawn row.
-    // No borrowed lease reference survives capture, including checked buffers.
-    if (this.vertices.length !== vertices.length) this.vertices = new Float64Array(vertices.length);
-    if (this.tint.length !== tint.length) this.tint = new Float64Array(tint.length);
-    copyNumbers(this.vertices, vertices);
-    copyNumbers(this.tint, tint);
+    // A materialized snapshot owns its data, so its old rows and buffers can
+    // be refilled directly. Only an unread draw requires a second workspace.
+    const preserve = this.retained === null && this.count > 0;
+    const rows = preserve ? this.pendingRows : this.rows;
+    let nextVertices = preserve ? this.pendingVertices : this.vertices;
+    let nextTint = preserve ? this.pendingTint : this.tint;
+    if (nextVertices.length !== vertices.length) nextVertices = new Float64Array(vertices.length);
+    if (nextTint.length !== tint.length) nextTint = new Float64Array(tint.length);
+    copyNumbers(nextVertices, vertices);
+    copyNumbers(nextTint, tint);
     for (let i = 0; i < count; i++) {
       const idx = drawOrder[i];
       const a = attachments[idx];
@@ -302,15 +322,18 @@ export class RetainedRuntimeFrame {
       if (!cached || !uv || !indices || cached.uv !== uv || cached.indices !== indices) {
         let slot = cached?.slot;
         if (!slot && seed) {
-          snapshot ??= seed();
+          if (!snapshot) {
+            snapshot = seed();
+            leaseGeneration(frame, this.owner, generation);
+          }
           slot = snapshot.order[i];
           if (!slot || slot.slot !== a.slot || slot.kind !== a.kind || slot.page !== a.page) {
             throw new Error(`${this.owner}: live slot "${a.slot}" needs a matching snapshot metadata seed at draw index ${i}`);
           }
         }
         slot ??= templateFromAttachment(a);
-        const uvs = Array.from(a.uvs);
-        slot = slot.kind === 'mesh' ? { ...slot, uvs, triangles: Array.from(a.triangles) } : { ...slot, uvs };
+        const uvs = savedNumbers(a.uvs);
+        slot = slot.kind === 'mesh' ? { ...slot, uvs, triangles: savedNumbers(a.triangles) } : { ...slot, uvs };
         cached = { slot, uv, indices };
         if (key !== undefined) {
           if (this.checkedTemplates.size >= Math.max(64, attachments.length * 2)) this.checkedTemplates.clear();
@@ -321,15 +344,15 @@ export class RetainedRuntimeFrame {
       const template = cached.slot;
       if (certTable !== null && idx >= 0 && idx < certTable.length && certTable[idx]?.plainNullDarkClip) {
         if (!slotsTable) {
-          slotsTable = new Array<PosedSlot | undefined>(attachments.length);
+          slotsTable = new Array<PosedSlot | undefined>(attachments.length).fill(undefined);
           this.fastTemplates.set(attachments, slotsTable);
         }
         slotsTable[idx] = template;
       }
-      let row = this.rows[i];
+      let row = rows[i];
       if (!row) {
         row = { template, offset: a.offset, count: a.count, tintOffset: a.slotIndex * 4 };
-        this.rows[i] = row;
+        rows[i] = row;
       }
       row.template = template;
       row.offset = a.offset; row.count = a.count; row.tintOffset = a.slotIndex * 4;
@@ -351,8 +374,19 @@ export class RetainedRuntimeFrame {
         row.clip = clip;
       }
     }
-    this.count = frame.count;
-    this.generation = frame.generation;
+    leaseGeneration(frame, this.owner, generation);
+    if (preserve) {
+      this.pendingRows = this.rows;
+      this.pendingVertices = this.vertices;
+      this.pendingTint = this.tint;
+    }
+    this.rows = rows;
+    this.vertices = nextVertices;
+    this.tint = nextTint;
+    this.fastSlots = null;
+    this.fastCerts = null;
+    this.count = count;
+    this.generation = generation;
     this.retained = null;
   }
 
