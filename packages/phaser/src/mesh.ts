@@ -67,8 +67,9 @@ function deleteVAO(renderer: Renderer, vao: VAO): void {
 // (including one left by a failed draw or context restore) must be overridden.
 function setColor(program: Program, name: string, color: number[]): void {
   const current = program.glUniforms.get(name)?.value;
-  if (!current || typeof current === 'number' || current[0] !== Math.fround(color[0]) ||
-      current[1] !== Math.fround(color[1]) || current[2] !== Math.fround(color[2]) ||
+  const r = Math.fround(color[0]), g = Math.fround(color[1]), b = Math.fround(color[2]);
+  if (!current || typeof current === 'number' || current[0] !== r ||
+      current[1] !== g || current[2] !== b ||
       program.uniformRequests.has(name)) program.setUniform(name, color);
 }
 
@@ -180,12 +181,15 @@ export class FrameSubmitter extends Phaser.Renderer.WebGL.RenderNodes.RenderNode
     transformer.setupMatrix(context, view, parentMatrix);
     const point = this.point;
     const positions = buffers.position.viewF32!;
+    const verts = view.vertices;
     let changed = false;
-    for (let i = 0; i < view.vertices.length; i += 4) {
-      point.set(view.vertices[i], view.vertices[i + 1]); transformer.transformVertex(point);
+    for (let i = 0, len = verts.length; i < len; i += 4) {
+      point.set(verts[i], verts[i + 1]); transformer.transformVertex(point);
       const offset = i / 2, x = Math.fround(point.x), y = Math.fround(point.y);
-      if (positions[offset] !== x || positions[offset + 1] !== y) changed = true;
-      positions[offset] = x; positions[offset + 1] = y;
+      if (positions[offset] !== x || positions[offset + 1] !== y) {
+        positions[offset] = x; positions[offset + 1] = y;
+        changed = true;
+      }
     }
     if (changed) buffers.position.update();
     const drawContext = context.getClone();

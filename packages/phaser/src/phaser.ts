@@ -108,6 +108,18 @@ function assertFiniteValues(values: DrawNumbers, expectedLength: number, field: 
   }
 }
 
+function isValidBlend(blend: unknown): blend is BlendMode {
+  switch (blend) {
+    case 'Normal':
+    case 'Additive':
+    case 'Multiply':
+    case 'Screen':
+      return true;
+    default:
+      return false;
+  }
+}
+
 interface SlotRow {
   name: string;
   page: string;
@@ -319,6 +331,12 @@ export class PhaserRenderer {
     }
     const names = stable ? null : new Set<string>();
     let plans: Map<PosedClip | DrawClip, ClipPlan> | undefined;
+    // Per-call single-slot (page, pma) cache: reset every renderOrder() call so
+    // warm-page dimension and GPU-backing mutations are still caught on slot 0.
+    let lastPage = '';
+    let lastPma = false;
+    let lastImage: HTMLImageElement | null = null;
+    let lastPageKey: string | undefined;
     // Refuse malformed data before touching the previous accepted scene.
     for (let n = 0; n < order.length; n++) {
       const slot = order[n];
@@ -331,11 +349,17 @@ export class PhaserRenderer {
       if (names?.has(slot.slot)) throw new Error(`${detail} repeats a slot name (expected unique names)`);
       names?.add(slot.slot);
       if (typeof slot.pma !== 'boolean') throw new Error(`${detail} has invalid pma=${describe(slot.pma)} (expected boolean)`);
-      const image = this.assets.pageImages.get(slot.page);
-      if (!image) throw new Error(`${detail} is missing from assets.pageImages (expected loaded page)`);
-      const { naturalWidth, naturalHeight } = image;
-      if (!Number.isSafeInteger(naturalWidth) || naturalWidth <= 0 || !Number.isSafeInteger(naturalHeight) || naturalHeight <= 0) {
-        throw new Error(`${detail} has naturalWidth=${describe(naturalWidth)} naturalHeight=${describe(naturalHeight)} (expected decoded page with positive dimensions)`);
+      let image: HTMLImageElement;
+      if (lastImage !== null && lastPage === slot.page) {
+        image = lastImage;
+      } else {
+        const fetched = this.assets.pageImages.get(slot.page);
+        if (!fetched) throw new Error(`${detail} is missing from assets.pageImages (expected loaded page)`);
+        const { naturalWidth, naturalHeight } = fetched;
+        if (!Number.isSafeInteger(naturalWidth) || naturalWidth <= 0 || !Number.isSafeInteger(naturalHeight) || naturalHeight <= 0) {
+          throw new Error(`${detail} has naturalWidth=${describe(naturalWidth)} naturalHeight=${describe(naturalHeight)} (expected decoded page with positive dimensions)`);
+        }
+        image = fetched;
       }
       const coords = slot.kind === 'region' ? slot.corners : slot.vertices;
       const coordCount = numberCount(coords);
@@ -355,12 +379,22 @@ export class PhaserRenderer {
       if (row.image !== image) row.image = image;
       // A retained page can outlive its native backing. Check the current
       // wrapper before committing any view, including on a sibling's first use.
-      const owned = this.textures[slot.pma ? 1 : 0].get(image);
-      const texture = owned?.texture ?? getPhaserPageTexture(this.native, image, slot.pma);
-      if (texture && !texture.source?.[0]?.glTexture?.webGLTexture) {
-        throw new Error(`${detail} has no native texture backing (expected an uploaded WebGL page)`);
+      let pageKey: string | undefined;
+      if (lastImage === image && lastPma === slot.pma) {
+        pageKey = lastPageKey;
+      } else {
+        const owned = this.textures[slot.pma ? 1 : 0].get(image);
+        const texture = owned?.texture ?? getPhaserPageTexture(this.native, image, slot.pma);
+        if (texture && !texture.source?.[0]?.glTexture?.webGLTexture) {
+          throw new Error(`${detail} has no native texture backing (expected an uploaded WebGL page)`);
+        }
+        pageKey = owned?.texture.key;
+        lastPage = slot.page;
+        lastImage = image;
+        lastPma = slot.pma;
+        lastPageKey = pageKey;
       }
-      row.pageKey = owned?.texture.key;
+      row.pageKey = pageKey;
       const priorView = row.view;
       const priorBuffers = priorView?.slotBuffers;
       const sameVertexCount = !this.alwaysReuploadGeometry && priorView !== undefined && priorView.vertices.length === coordCount * 2;
@@ -384,7 +418,7 @@ export class PhaserRenderer {
         }
       }
       if (!row.reuseIndex) row.immutableIndex = isImmutableSpan(triangles, indexed);
-      if (typeof slot.blend !== 'string' || !Object.hasOwn(BLEND_PHASER, slot.blend)) throw new Error(`${detail} has unsupported blend "${describe(slot.blend)}" (expected Normal, Additive, Multiply or Screen)`);
+      if (!isValidBlend(slot.blend)) throw new Error(`${detail} has unsupported blend "${describe(slot.blend)}" (expected Normal, Additive, Multiply or Screen)`);
       if (slot.clip !== undefined && !plans?.has(slot.clip)) {
         if (!indexed && slot.clip) {
           const clip = slot.clip;

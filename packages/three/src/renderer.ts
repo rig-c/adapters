@@ -3,7 +3,7 @@ import type { LiveFrame, ModelAssets, PosedFrame, PosedSlot } from '@rig-c/play'
 import type { Group, ShaderMaterial, Texture, WebGLRenderer } from 'three';
 import { createEntry, updateEntry, type Entry } from './mesh.ts';
 import { getLivePageTextureCount, getSharedPageTexture, pagePma, releasePage, retainMaterial } from './pages.ts';
-import { prepare, type Prepared } from './prepare.ts';
+import { prepare, type PageCache, type Prepared } from './prepare.ts';
 
 export function isWebGLHost(value: unknown): value is WebGLRenderer { return typeof value === 'object' && value !== null && 'isWebGLRenderer' in value && value.isWebGLRenderer === true; }
 
@@ -78,6 +78,9 @@ export class ThreeRenderer {
     for (let i = 0; stable && i < count; i++) stable = rows[i].name === order[i]?.slot;
     const occurrences = stable ? null : new Map<string, number>();
     const capacity = this.host.capabilities.maxTextureSize;
+    // Per-call single-slot page cache: reset every renderOrder() call so warm-page
+    // dimension mutations are still caught on slot 0 of the next frame.
+    const pageCache: PageCache = { page: '', image: null };
     try {
       for (let i = 0; i < count; i++) {
         const slot = order[i], row = rows[i];
@@ -92,16 +95,24 @@ export class ThreeRenderer {
           key = row.key;
           prior = row.entry;
         }
-        rows[i] = prepare(slot, key, indexed, this.assets, capacity, prior, this.alwaysReuploadGeometry, row);
+        rows[i] = prepare(slot, key, indexed, this.assets, capacity, prior, this.alwaysReuploadGeometry, row, pageCache);
       }
       rows.length = count;
       // Only pages without a retained convention need a temporary map.
       let conventions: Map<HTMLImageElement, boolean> | undefined;
+      let lastImage: HTMLImageElement | null = null;
+      let lastPma = false;
       for (let i = 0; i < count; i++) {
         const { image, slot } = rows[i];
+        if (image === lastImage) {
+          if (lastPma !== slot.pma) throw new Error(`ThreeRenderer: slot "${slot.slot}" page "${slot.page}" pma=${slot.pma} conflicts with retained pma=${lastPma} (expected one convention per page image)`);
+          continue;
+        }
         const pma = pagePma(image) ?? conventions?.get(image);
         if (pma === undefined) (conventions ??= new Map()).set(image, slot.pma);
         else if (pma !== slot.pma) throw new Error(`ThreeRenderer: slot "${slot.slot}" page "${slot.page}" pma=${slot.pma} conflicts with retained pma=${pma} (expected one convention per page image)`);
+        lastImage = image;
+        lastPma = pma ?? slot.pma;
       }
     } catch (error) {
       rows.length = 0;
@@ -111,9 +122,18 @@ export class ThreeRenderer {
     const children = this.root.children, start = children.length - count;
     let placed = this.activeCount === count && start >= 0;
     this.activeCount = -1; // A host exception must force a fresh placement.
+    let lastMatImage: HTMLImageElement | null = null;
+    let lastMaterial: ShaderMaterial | null = null;
     for (let i = 0; i < count; i++) {
       const item = rows[i];
-      const material = this.material(item);
+      let material: ShaderMaterial;
+      if (item.image === lastMatImage && lastMaterial !== null) {
+        material = lastMaterial;
+      } else {
+        material = this.material(item);
+        lastMatImage = item.image;
+        lastMaterial = material;
+      }
       let entry = item.entry;
       if (!entry) {
         entry = createEntry(item, material);
