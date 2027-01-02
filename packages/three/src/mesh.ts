@@ -1,4 +1,4 @@
-import { isImmutableSpan, numberCount, numberOffset, numberSource } from '@rig-c/adapters-shared';
+import { isImmutableSpan } from '@rig-c/adapters-shared';
 import type { BlendMode, LiveNumbers, PosedSlot } from '@rig-c/play';
 import {
   AddEquation, BufferAttribute, BufferGeometry, DataTexture, DstColorFactor, DynamicDrawUsage,
@@ -78,9 +78,8 @@ interface Uploads {
 export function updateEntry(entry: Entry, item: Prepared, indexed: boolean, uploads: Uploads): void {
   const { mesh } = entry;
   const { slot } = item;
-  const positions = slot.kind === 'region' ? slot.corners : slot.vertices;
   const indices = slot.kind === 'region' ? REGION_INDICES : slot.triangles;
-  const positionCount = numberCount(positions), posLength = positionCount / 2 * 3;
+  const positionCount = item.pointsCount, posLength = positionCount / 2 * 3;
   let posAttr = mesh.geometry.getAttribute('position') as BufferAttribute | undefined;
   let uvAttr = mesh.geometry.getAttribute('uv') as BufferAttribute | undefined;
   let index = mesh.geometry.getIndex();
@@ -95,7 +94,7 @@ export function updateEntry(entry: Entry, item: Prepared, indexed: boolean, uplo
     posAttr = uvAttr = undefined; index = null;
     entry.uvs = entry.indices = null;
   }
-  const tint = numberSource(slot.tint), offset = numberOffset(slot.tint);
+  const tint = item.tintSource, offset = item.tintOffset;
   for (let i = 0; i < 4; i++) {
     const value = tint[offset + i];
     if (entry.light[i] !== value) entry.light[i] = value;
@@ -124,7 +123,7 @@ export function updateEntry(entry: Entry, item: Prepared, indexed: boolean, uplo
     mesh.geometry.setAttribute('position', posAttr);
   }
   const posArray = posAttr.array as Float32Array;
-  const posSource = numberSource(positions), posOffset = numberOffset(positions);
+  const posSource = item.pointsSource, posOffset = item.pointsOffset;
   // Separate the packed runtime load site from snapshots and checked leases.
   if (posSource instanceof Float64Array) {
     for (let i = posOffset, out = 0; out < posLength; i += 2, out += 3) {
