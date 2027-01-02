@@ -1,7 +1,8 @@
 import type { LiveAttachment, LiveFrame, LiveNumbers, PosedClip, PosedFrame, PosedMesh, PosedRegion, PosedSlot } from '@rig-c/play';
 import {
-  attachmentAt, certifyAttachments, checkFrame, checkRetained, checkRetainedStructural,
-  frozenData, isPlainTypedArray, spanToken, type CertifiedSlot,
+  attachmentAt, certifyAttachments, checkDynamicDarkClip, checkFrame, checkRetained,
+  checkRetainedDynamic, checkRetainedStructural, frozenData, isPlainTypedArray, spanToken,
+  type CertifiedSlot,
 } from './live-validation.ts';
 export { isImmutableSpan } from './live-validation.ts';
 
@@ -43,7 +44,7 @@ function leaseGeneration(frame: LiveFrame, owner: string, expected?: number): nu
 function certifiedAt(table: ReadonlyArray<CertifiedSlot | null>, index: number, vertices: number, tint: number): CertifiedSlot | null {
   if (!Number.isInteger(index) || index < 0 || index >= table.length) return null;
   const cert = table[index];
-  return cert?.plainNullDarkClip && cert.minVerticesLength <= vertices && cert.minTintLength <= tint ? cert : null;
+  return cert !== null && cert.minVerticesLength <= vertices && cert.minTintLength <= tint ? cert : null;
 }
 
 /** Pooled draw views. All lease references are dropped at the end of render(). */
@@ -90,6 +91,9 @@ export class LiveDrawViews {
           row.points.source = vertices;
           row.tint.source = tint;
           const slot = row.slot;
+          // A dynamic dark/clip getter may throw. Record this row for release()
+          // before invoking any getter so borrowed references are always cleared.
+          if (i >= this.activeCount) this.activeCount = i + 1;
           if (row.cert !== cert) {
             row.points.offset = cert.offset;
             row.tint.offset = cert.tintOffset;
@@ -102,11 +106,18 @@ export class LiveDrawViews {
             row.identity = 0;
           }
           slot.uvs = cert.uvs;
-          slot.dark = undefined;
-          slot.clip = undefined;
           if (slot.kind === 'mesh') slot.triangles = cert.triangles;
+          if (cert.plainNullDarkClip) {
+            slot.dark = undefined;
+            slot.clip = undefined;
+          } else {
+            const dark = cert.plainNullDark ? null : cert.attachment.dark;
+            const clip = cert.plainNullClip ? null : cert.attachment.clip;
+            if (dark !== null || clip !== null) checkDynamicDarkClip(owner, cert.slot, dark, clip);
+            slot.dark = dark ?? undefined;
+            slot.clip = clip ?? undefined;
+          }
           this.order[i] = slot;
-          if (i >= this.activeCount) this.activeCount = i + 1;
           continue;
         }
       }
@@ -289,7 +300,14 @@ export class RetainedRuntimeFrame {
         const idx = drawOrder[validated];
         const cert = certifiedAt(certTable, idx, verticesLength, tintLength);
         if (cert === null || slotsTable[idx] === undefined) break;
-        if (this.liveFrameChecks) checkRetained(frame, cert.attachment, this.owner);
+        if (cert.plainNullDarkClip) {
+          if (this.liveFrameChecks) checkRetainedDynamic(frame, cert, this.owner);
+        } else {
+          const dark = cert.plainNullDark ? null : cert.attachment.dark;
+          const clip = cert.plainNullClip ? null : cert.attachment.clip;
+          if (dark !== null || clip !== null) break;
+          if (this.liveFrameChecks) checkRetainedDynamic(frame, cert, this.owner);
+        }
       }
       if (validated === count) {
         leaseGeneration(frame, this.owner, generation);
@@ -361,7 +379,7 @@ export class RetainedRuntimeFrame {
         if (key !== undefined && !needsSeed) this.cacheByName(key, cached, capacity);
       }
       const template = cached.slot;
-      const certified = certTable?.[idx]?.plainNullDarkClip;
+      const certified = certTable?.[idx] != null;
       if (certified && !slotsTable) {
         slotsTable = new Array<PosedSlot | undefined>(attachments.length).fill(undefined);
         this.fastTemplates.set(attachments, slotsTable);
