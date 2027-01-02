@@ -2,7 +2,7 @@ import { Graphics, type Container } from 'pixi.js';
 import type { DrawMesh, DrawRegion, NumberSpan } from './live.ts';
 import { drawClipIntoGraphics, type ValidatedClip } from './validation.ts';
 import {
-  updateRegionView, updateMeshView, type RegionSlotEntry, type MeshSlotEntry, type PreparedSlotItem,
+  updateRegionReuse, updateRegionView, updateMeshView, type RegionSlotEntry, type MeshSlotEntry, type PreparedSlotItem,
 } from './slot-views.ts';
 
 // A stencil mask needs the root's coordinate space. Otherwise leave instances
@@ -75,11 +75,14 @@ export function submitSlots(
   }
 
   let maskIndex = 0;
+  const children = root.children;
   for (let i = 0; i < count; i++) {
     const item = prepared[i];
     let view: Container;
     if (item.kind === 'region') {
-      view = updateRegionView(regions, item, item.slot as DrawRegion);
+      view = reuse
+        ? updateRegionReuse(item.regionEntry!, item.texture, (item.slot as DrawRegion).corners)
+        : updateRegionView(regions, item, item.slot as DrawRegion);
     } else if (reuse) {
       const entry = item.meshEntry!;
       if (!held && copyLivePositions(entry.positions, (item.slot as DrawMesh).vertices as NumberSpan)) {
@@ -96,7 +99,7 @@ export function submitSlots(
     } else {
       clearMask(view);
     }
-    if (root.children[i] !== view) root.addChildAt(view, i);
+    if (children[i] !== view) root.addChildAt(view, i);
   }
   // Visibility is membership in draw order. A kind or name replacement
   // can push an obsolete child past the end even at a constant slot count.

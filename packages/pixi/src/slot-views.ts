@@ -98,6 +98,103 @@ export function destroySlotViews(
   regionTextures.clear();
 }
 
+function updateRegionTransform(
+  entry: RegionSlotEntry,
+  sprite: Sprite,
+  texture: Texture,
+  cornersSpan: DrawRegion['corners'],
+  textureChanged: boolean,
+): void {
+  // Apply the affine basis (a, b, c, d, tx, ty) directly via position,
+  // skew, and scale with rotation=0 rather than sprite.setFromMatrix(),
+  // because PixiJS Matrix.decompose zeroes skew when |skewX + skewY| < 1e-5,
+  // which would shift corners of large sprites by up to ~3.3e-5 px.
+  const corners = numberSource(cornersSpan);
+  const cornerOffset = numberOffset(cornersSpan);
+  const c0 = corners[cornerOffset + 0];
+  const c1 = corners[cornerOffset + 1];
+  const c2 = corners[cornerOffset + 2];
+  const c3 = corners[cornerOffset + 3];
+  const c4 = corners[cornerOffset + 4];
+  const c5 = corners[cornerOffset + 5];
+  if (
+    !textureChanged &&
+    entry.c0 === c0 &&
+    entry.c1 === c1 &&
+    entry.c2 === c2 &&
+    entry.c3 === c3 &&
+    entry.c4 === c4 &&
+    entry.c5 === c5
+  ) {
+    return;
+  }
+  entry.c0 = c0;
+  entry.c1 = c1;
+  entry.c2 = c2;
+  entry.c3 = c3;
+  entry.c4 = c4;
+  entry.c5 = c5;
+  const sblX = c0;
+  const sblY = -c1;
+  const sulX = c2;
+  const sulY = -c3;
+  const surX = c4;
+  const surY = -c5;
+  if (sprite.x !== sulX || sprite.y !== sulY) sprite.position.set(sulX, sulY);
+  const abX = surX - sulX;
+  const abY = surY - sulY;
+  const cdX = sblX - sulX;
+  const cdY = sblY - sulY;
+  if (
+    !textureChanged &&
+    entry.abX === abX &&
+    entry.abY === abY &&
+    entry.cdX === cdX &&
+    entry.cdY === cdY
+  ) {
+    return;
+  }
+  entry.abX = abX;
+  entry.abY = abY;
+  entry.cdX = cdX;
+  entry.cdY = cdY;
+  const w = texture.orig.width;
+  const h = texture.orig.height;
+  let skX: number;
+  let skY: number;
+  let scX: number;
+  let scY: number;
+  if (abY === 0 && cdX === 0 && abX > 0 && cdY > 0) {
+    skX = 0;
+    skY = 0;
+    scX = abX / w;
+    scY = cdY / h;
+  } else {
+    const a = abX / w;
+    const b = abY / w;
+    const c = cdX / h;
+    const d = cdY / h;
+    skX = Math.atan2(c, d);
+    skY = Math.atan2(b, a);
+    scX = Math.sqrt(a * a + b * b);
+    scY = Math.sqrt(c * c + d * d);
+  }
+  if (sprite.rotation !== 0) sprite.rotation = 0;
+  if (sprite.skew.x !== skX || sprite.skew.y !== skY) sprite.skew.set(skX, skY);
+  if (sprite.scale.x !== scX || sprite.scale.y !== scY) sprite.scale.set(scX, scY);
+}
+
+/** Fast path for reuseLive()-verified region slots: metadata, texture, color, and blend are already committed. */
+export function updateRegionReuse(
+  entry: RegionSlotEntry,
+  texture: Texture,
+  corners: DrawRegion['corners'],
+): Sprite {
+  const { sprite } = entry;
+  updateRegionTransform(entry, sprite, texture, corners, false);
+  return sprite;
+}
+
 export function updateRegionView(
   regions: Map<string, RegionSlotEntry>,
   item: PreparedSlotItem,
@@ -148,67 +245,7 @@ export function updateRegionView(
   entry.texture = item.texture;
 
   applyColorAndBlend(entry, sprite, item);
-
-  // Apply the affine basis (a, b, c, d, tx, ty) directly via position,
-  // skew, and scale with rotation=0 rather than sprite.setFromMatrix(),
-  // because PixiJS Matrix.decompose zeroes skew when |skewX + skewY| < 1e-5,
-  // which would shift corners of large sprites by up to ~3.3e-5 px.
-  const corners = numberSource(slot.corners);
-  const cornerOffset = numberOffset(slot.corners);
-  const c0 = corners[cornerOffset + 0];
-  const c1 = corners[cornerOffset + 1];
-  const c2 = corners[cornerOffset + 2];
-  const c3 = corners[cornerOffset + 3];
-  const c4 = corners[cornerOffset + 4];
-  const c5 = corners[cornerOffset + 5];
-  if (
-    textureChanged ||
-    entry.c0 !== c0 ||
-    entry.c1 !== c1 ||
-    entry.c2 !== c2 ||
-    entry.c3 !== c3 ||
-    entry.c4 !== c4 ||
-    entry.c5 !== c5
-  ) {
-    entry.c0 = c0;
-    entry.c1 = c1;
-    entry.c2 = c2;
-    entry.c3 = c3;
-    entry.c4 = c4;
-    entry.c5 = c5;
-    const sblX = c0;
-    const sblY = -c1;
-    const sulX = c2;
-    const sulY = -c3;
-    const surX = c4;
-    const surY = -c5;
-    if (sprite.x !== sulX || sprite.y !== sulY) sprite.position.set(sulX, sulY);
-    const abX = surX - sulX;
-    const abY = surY - sulY;
-    const cdX = sblX - sulX;
-    const cdY = sblY - sulY;
-    if (
-      textureChanged ||
-      entry.abX !== abX ||
-      entry.abY !== abY ||
-      entry.cdX !== cdX ||
-      entry.cdY !== cdY
-    ) {
-      entry.abX = abX;
-      entry.abY = abY;
-      entry.cdX = cdX;
-      entry.cdY = cdY;
-      const w = item.texture.orig.width;
-      const h = item.texture.orig.height;
-      const a = abX / w;
-      const b = abY / w;
-      const c = cdX / h;
-      const d = cdY / h;
-      if (sprite.rotation !== 0) sprite.rotation = 0;
-      sprite.skew.set(Math.atan2(c, d), Math.atan2(b, a));
-      sprite.scale.set(Math.sqrt(a * a + b * b), Math.sqrt(c * c + d * d));
-    }
-  }
+  updateRegionTransform(entry, sprite, item.texture, slot.corners, textureChanged);
 
   return sprite;
 }
