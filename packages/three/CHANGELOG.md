@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.3](https://github.com/rig-c/adapters/compare/three-v0.2.2...three-v0.2.3) (2027-01-02)
+
+
+### Performance Improvements
+
+* **three:** port Wave 2 steady-state hot-loop optimizations ([#223](https://github.com/rig-c/adapters/pull/223)) ([c206bd7](https://github.com/rig-c/adapters/commit/c206bd747ac8005f52cd331f090dc912a0c4f7af)), closes [#222](https://github.com/rig-c/adapters/issues/222)
+* **shared:** fast-path certified attachments with dynamic dark/clip getters ([#219](https://github.com/rig-c/adapters/pull/219)) ([b205c82](https://github.com/rig-c/adapters/commit/b205c824291cef56b5de5d5e7038668ae8906a41)), closes [#218](https://github.com/rig-c/adapters/issues/218)
+
 ## [0.2.2](https://github.com/rig-c/adapters/compare/three-v0.2.1...three-v0.2.2) (2027-01-02)
 
 

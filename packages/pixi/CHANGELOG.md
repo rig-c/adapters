@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.2](https://github.com/rig-c/adapters/compare/pixi-v0.3.1...pixi-v0.3.2) (2027-01-02)
+
+
+### Performance Improvements
+
+* **pixi:** trim per-slot region reuse, ObservablePoint writes, and submitSlots hot loops ([#225](https://github.com/rig-c/adapters/pull/225)) ([28a6df9](https://github.com/rig-c/adapters/commit/28a6df92f569b69dac221ce694566442f9a707c3)), closes [#224](https://github.com/rig-c/adapters/issues/224)
+* **pixi:** trim direct-view fillOrder, updateRenderable, canDrawDirect, and pageImageFor hot loops ([#221](https://github.com/rig-c/adapters/pull/221)) ([c451cf9](https://github.com/rig-c/adapters/commit/c451cf924403faf2a8a7435c6d8c805919eda25a)), closes [#220](https://github.com/rig-c/adapters/issues/220)
+* **shared:** fast-path certified attachments with dynamic dark/clip getters ([#219](https://github.com/rig-c/adapters/pull/219)) ([b205c82](https://github.com/rig-c/adapters/commit/b205c824291cef56b5de5d5e7038668ae8906a41)), closes [#218](https://github.com/rig-c/adapters/issues/218)
+
 ## [0.3.1](https://github.com/rig-c/adapters/compare/pixi-v0.3.0...pixi-v0.3.1) (2027-01-02)
 
 
