@@ -7,11 +7,13 @@ import type { RendererTextures } from './page-textures.ts';
 import type { MeshSlotEntry, PreparedSlotItem, RegionSlotEntry } from './slot-views.ts';
 
 function blendPixiMode(blend: unknown): BLEND_MODES | undefined {
-  if (blend === 'Normal') return 'normal';
-  if (blend === 'Additive') return 'add';
-  if (blend === 'Multiply') return 'multiply';
-  if (blend === 'Screen') return 'screen';
-  return undefined;
+  switch (blend) {
+    case 'Normal': return 'normal';
+    case 'Additive': return 'add';
+    case 'Multiply': return 'multiply';
+    case 'Screen': return 'screen';
+    default: return undefined;
+  }
 }
 
 export interface ValidatedPageInfo {
@@ -133,7 +135,13 @@ export class PageCursor {
         const mesh = entry.mesh;
         if (mesh.texture !== item.texture || mesh.label !== slot.slot || mesh.tint !== item.color ||
             mesh.alpha !== item.alpha || mesh.blendMode !== item.blendMode) return false;
-      } else if (item.regionEntry!.uvsRef !== slot.uvs) return false;
+      } else {
+        const entry = item.regionEntry!;
+        if (entry.uvsRef !== slot.uvs || entry.darkApplied) return false;
+        const sprite = entry.sprite;
+        if (sprite.texture !== item.texture || sprite.label !== slot.slot || sprite.tint !== item.color ||
+            sprite.alpha !== item.alpha || sprite.blendMode !== item.blendMode) return false;
+      }
     }
     // Another renderer may have retagged the shared page since the last draw.
     this.textures.sourceFor(image, this.sourcePma);
