@@ -18,5 +18,10 @@ export {
   numberSource,
   RetainedRuntimeFrame,
 } from './live.ts';
+export {
+  type CertifiedSlot,
+  certifyAttachments,
+  isPlainTypedArray,
+} from './live-validation.ts';
 
 

@@ -23,7 +23,6 @@ const meshFields = [...commonFields, 'vertices', 'triangles', 'sequence'];
 const regionFields = [...commonFields, 'corners'];
 const regionIndices = [0, 1, 2, 0, 2, 3];
 // The record stores BL, UL, UR, BR. The stock Pixi index payload uses UL, UR, BR, BL.
-const regionOffsets = [2, 4, 6, 0];
 
 function refuse(code: string, ordinal: number, slot: string, detail: string): never {
   throw new Error(`PIXI_DIRECT_${code}: drawOrder[${ordinal}] slot "${slot}" ${detail}`);
@@ -45,6 +44,11 @@ interface DrawPlan {
   uvToken: number;
   indexToken: number;
   indexChanged: boolean;
+  pointsSource: LiveNumbers;
+  pointsOffset: number;
+  pointsCount: number;
+  tintSource: LiveNumbers;
+  tintOffset: number;
 }
 
 // Leave the class body and version-sensitive named exports untouched on older peers.
@@ -144,11 +148,24 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
     }
 
     // Resolve the full frame before changing any currently submitted draw data.
+    // Cache the last resolved (page, pma) texture for this single call only so
+    // warm-page dimension changes are still caught on the very next frame.
+    let lastPage = '';
+    let lastPma = false;
+    let lastTexture: Pixi.Texture | null = null;
     for (let ordinal = 0; ordinal < order.length; ordinal++) {
       const slot = order[ordinal];
-      if (typeof slot.blend !== 'string') refuse('BLEND', ordinal, slot.slot, `found ${typeof slot.blend}; expected a blend name`);
-      const blendMode = Object.hasOwn(blends, slot.blend) ? blends[slot.blend] : undefined;
-      if (blendMode === undefined) refuse('BLEND', ordinal, slot.slot, `found ${slot.blend}; expected Normal, Additive, Multiply, or Screen`);
+      const blendName = slot.blend;
+      if (typeof blendName !== 'string') refuse('BLEND', ordinal, slot.slot, `found ${typeof blendName}; expected a blend name`);
+      let blendMode: Pixi.BLEND_MODES | undefined;
+      switch (blendName) {
+        case 'Normal': blendMode = blends.Normal; break;
+        case 'Additive': blendMode = blends.Additive; break;
+        case 'Multiply': blendMode = blends.Multiply; break;
+        case 'Screen': blendMode = blends.Screen; break;
+        default: blendMode = Object.hasOwn(blends, blendName) ? blends[blendName] : undefined;
+      }
+      if (blendMode === undefined) refuse('BLEND', ordinal, slot.slot, `found ${blendName}; expected Normal, Additive, Multiply, or Screen`);
       if (typeof slot.pma !== 'boolean') refuse('PMA', ordinal, slot.slot, 'expected a boolean page alpha mode');
 
       const isRegion = slot.kind === 'region';
@@ -162,21 +179,21 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
       if ((!indexed && !Array.isArray(slot.tint)) || numberCount(slot.tint) !== 4) {
         refuse('TINT', ordinal, slot.slot, 'expected four tint values');
       }
+      const pointsSource = numberSource(points);
+      const pointsOffset = numberOffset(points);
+      const tintSource = numberSource(slot.tint);
+      const tintOffset = numberOffset(slot.tint);
       if (checkDynamic) {
-        const positions = numberSource(points);
-        const start = numberOffset(points);
         for (let i = 0; i < count; i++) {
-          if (!indexed && !Object.hasOwn(positions, i)) refuse('GEOMETRY', ordinal, slot.slot, `missing ${pointField}[${i}]; expected an own coordinate`);
-          const value = positions[start + i];
+          if (!indexed && !Object.hasOwn(pointsSource, i)) refuse('GEOMETRY', ordinal, slot.slot, `missing ${pointField}[${i}]; expected an own coordinate`);
+          const value = pointsSource[pointsOffset + i];
           if (!fitsFloat32(value)) {
             refuse('GEOMETRY', ordinal, slot.slot, `found ${pointField}[${i}]=${describeNumber(value)}; expected a finite Float32`);
           }
         }
-        const tint = numberSource(slot.tint);
-        const tintOffset = numberOffset(slot.tint);
         for (let i = 0; i < 4; i++) {
-          if (!indexed && !Object.hasOwn(tint, i)) refuse('TINT', ordinal, slot.slot, `missing tint[${i}]; expected an own channel`);
-          if (!Number.isFinite(tint[tintOffset + i])) refuse('TINT', ordinal, slot.slot, `expected finite tint[${i}]`);
+          if (!indexed && !Object.hasOwn(tintSource, i)) refuse('TINT', ordinal, slot.slot, `missing tint[${i}]; expected an own channel`);
+          if (!Number.isFinite(tintSource[tintOffset + i])) refuse('TINT', ordinal, slot.slot, `expected finite tint[${i}]`);
         }
       }
       if (!slot.uvs || (!indexed && !Array.isArray(slot.uvs)) || slot.uvs.length !== count) {
@@ -212,7 +229,15 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
         }
       }
 
-      const texture = textureFor(slot, ordinal);
+      let texture: Pixi.Texture;
+      if (lastTexture !== null && lastPage === slot.page && lastPma === slot.pma) {
+        texture = lastTexture;
+      } else {
+        texture = textureFor(slot, ordinal);
+        lastPage = slot.page;
+        lastPma = slot.pma;
+        lastTexture = texture;
+      }
       const plan = plans[ordinal];
       if (plan) {
         plan.texture = texture;
@@ -220,8 +245,16 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
         plan.uvToken = uvToken;
         plan.indexToken = indexToken;
         plan.indexChanged = indexChanged;
+        plan.pointsSource = pointsSource;
+        plan.pointsOffset = pointsOffset;
+        plan.pointsCount = count;
+        plan.tintSource = tintSource;
+        plan.tintOffset = tintOffset;
       } else {
-        plans[ordinal] = { texture, blendMode, uvToken, indexToken, indexChanged };
+        plans[ordinal] = {
+          texture, blendMode, uvToken, indexToken, indexChanged,
+          pointsSource, pointsOffset, pointsCount: count, tintSource, tintOffset,
+        };
       }
       layoutChanged ||= indexChanged || old?.kind !== slot.kind ||
         old.positions.length !== count || old.texture !== texture || old.blendMode !== blendMode;
@@ -232,14 +265,13 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
     let dirty = layoutChanged;
     for (let ordinal = 0; ordinal < order.length; ordinal++) {
       const slot = order[ordinal];
-      const { texture, blendMode, uvToken, indexToken, indexChanged } = plans[ordinal];
+      const plan = plans[ordinal];
+      const { texture, blendMode, uvToken, indexToken, indexChanged, pointsSource, pointsOffset, pointsCount, tintSource, tintOffset } = plan;
       const isRegion = slot.kind === 'region';
-      const points = isRegion ? slot.corners : slot.vertices;
-      const count = numberCount(points);
       const indices = isRegion ? regionIndices : slot.triangles;
       let draw = draws[ordinal];
-      if (!draw || draw.kind !== slot.kind || draw.positions.length !== count || draw.indices.length !== indices.length) {
-        draw = draws[ordinal] = new DirectDraw(slot.kind, count, indices.length, texture, blendMode);
+      if (!draw || draw.kind !== slot.kind || draw.positions.length !== pointsCount || draw.indices.length !== indices.length) {
+        draw = draws[ordinal] = new DirectDraw(slot.kind, pointsCount, indices.length, texture, blendMode);
         draw.indices.set(indices);
       } else if (indexChanged) {
         draw.indices.set(indices);
@@ -248,33 +280,70 @@ const DirectViewClass: (new (refreshPages: () => boolean) => DirectView) | null 
       draw.blendMode = blendMode;
       draw.indexToken = indexToken;
 
-      const positions = numberSource(points);
-      const start = numberOffset(points);
-      for (let i = 0; i < count; i += 2) {
-        const offset = isRegion ? regionOffsets[i / 2] : i;
-        const x = draw.positions[i], y = draw.positions[i + 1];
-        draw.positions[i] = positions[start + offset];
-        draw.positions[i + 1] = -positions[start + offset + 1];
-        dirty ||= x !== draw.positions[i] || y !== draw.positions[i + 1];
+      const dstPos = draw.positions;
+      if (isRegion) {
+        const px0 = Math.fround(pointsSource[pointsOffset + 2]);
+        const py0 = Math.fround(-pointsSource[pointsOffset + 3]);
+        const px1 = Math.fround(pointsSource[pointsOffset + 4]);
+        const py1 = Math.fround(-pointsSource[pointsOffset + 5]);
+        const px2 = Math.fround(pointsSource[pointsOffset + 6]);
+        const py2 = Math.fround(-pointsSource[pointsOffset + 7]);
+        const px3 = Math.fround(pointsSource[pointsOffset]);
+        const py3 = Math.fround(-pointsSource[pointsOffset + 1]);
+        if (dstPos[0] !== px0 || dstPos[1] !== py0 || dstPos[2] !== px1 || dstPos[3] !== py1 ||
+            dstPos[4] !== px2 || dstPos[5] !== py2 || dstPos[6] !== px3 || dstPos[7] !== py3) {
+          dstPos[0] = px0; dstPos[1] = py0;
+          dstPos[2] = px1; dstPos[3] = py1;
+          dstPos[4] = px2; dstPos[5] = py2;
+          dstPos[6] = px3; dstPos[7] = py3;
+          dirty = true;
+        }
+      } else {
+        for (let i = 0; i < pointsCount; i += 2) {
+          const px = Math.fround(pointsSource[pointsOffset + i]);
+          const py = Math.fround(-pointsSource[pointsOffset + i + 1]);
+          if (dstPos[i] !== px || dstPos[i + 1] !== py) {
+            dstPos[i] = px;
+            dstPos[i + 1] = py;
+            dirty = true;
+          }
+        }
       }
       if (uvToken === 0 || draw.uvToken !== uvToken) {
-        for (let i = 0; i < count; i += 2) {
-          const offset = isRegion ? regionOffsets[i / 2] : i;
-          const u = draw.uvs[i], v = draw.uvs[i + 1];
-          draw.uvs[i] = slot.uvs[offset];
-          draw.uvs[i + 1] = slot.uvs[offset + 1];
-          dirty ||= u !== draw.uvs[i] || v !== draw.uvs[i + 1];
+        const dstUvs = draw.uvs;
+        const srcUvs = slot.uvs;
+        if (isRegion) {
+          const u0 = Math.fround(srcUvs[2]), v0 = Math.fround(srcUvs[3]);
+          const u1 = Math.fround(srcUvs[4]), v1 = Math.fround(srcUvs[5]);
+          const u2 = Math.fround(srcUvs[6]), v2 = Math.fround(srcUvs[7]);
+          const u3 = Math.fround(srcUvs[0]), v3 = Math.fround(srcUvs[1]);
+          if (dstUvs[0] !== u0 || dstUvs[1] !== v0 || dstUvs[2] !== u1 || dstUvs[3] !== v1 ||
+              dstUvs[4] !== u2 || dstUvs[5] !== v2 || dstUvs[6] !== u3 || dstUvs[7] !== v3) {
+            dstUvs[0] = u0; dstUvs[1] = v0;
+            dstUvs[2] = u1; dstUvs[3] = v1;
+            dstUvs[4] = u2; dstUvs[5] = v2;
+            dstUvs[6] = u3; dstUvs[7] = v3;
+            dirty = true;
+          }
+        } else {
+          for (let i = 0; i < pointsCount; i += 2) {
+            const u = Math.fround(srcUvs[i]);
+            const v = Math.fround(srcUvs[i + 1]);
+            if (dstUvs[i] !== u || dstUvs[i + 1] !== v) {
+              dstUvs[i] = u;
+              dstUvs[i + 1] = v;
+              dirty = true;
+            }
+          }
         }
       }
       draw.uvToken = uvToken;
 
-      const tint = numberSource(slot.tint);
-      const offset = numberOffset(slot.tint);
-      const r = Math.round(clamp01(tint[offset]) * 255);
-      const g = Math.round(clamp01(tint[offset + 1]) * 255);
-      const b = Math.round(clamp01(tint[offset + 2]) * 255);
+      const r = Math.round(clamp01(tintSource[tintOffset]) * 255);
+      const g = Math.round(clamp01(tintSource[tintOffset + 1]) * 255);
+      const b = Math.round(clamp01(tintSource[tintOffset + 2]) * 255);
       const color = r | (g << 8) | (b << 16);
-      const alpha = clamp01(tint[offset + 3]);
+      const alpha = clamp01(tintSource[tintOffset + 3]);
       dirty ||= draw.tint !== color || draw.alpha !== alpha;
       draw.tint = color;
       draw.alpha = alpha;

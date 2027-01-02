@@ -1,3 +1,4 @@
+import { certifyAttachments, isPlainTypedArray } from '@rig-c/adapters-shared';
 import type { LiveFrame, PosedFrame } from '@rig-c/play';
 import * as Pixi from 'pixi.js';
 
@@ -35,6 +36,23 @@ export function canDrawDirect(rig: Pixi.Container, frame: LiveFrame | PosedFrame
   }
   const { count, drawOrder, attachments } = frame;
   if (!Number.isInteger(count) || count < 0 || count > drawOrder.length) return false;
+  const certTable = isPlainTypedArray(drawOrder) ? certifyAttachments(attachments) : null;
+  if (certTable !== null) {
+    const tableLen = certTable.length;
+    for (let i = 0; i < count; i++) {
+      const idx = drawOrder[i];
+      const cert = idx >= 0 && idx < tableLen ? certTable[idx] : undefined;
+      if (cert != null) {
+        if (cert.plainNullDarkClip) continue;
+        const a = cert.attachment;
+        if ((!cert.plainNullClip && a.clip != null) || (!cert.plainNullDark && a.dark != null)) return false;
+        continue;
+      }
+      const attachment = attachments[idx];
+      if (attachment?.clip != null || attachment?.dark != null) return false;
+    }
+    return true;
+  }
   for (let i = 0; i < count; i++) {
     const attachment = attachments[drawOrder[i]];
     if (attachment?.clip != null || attachment?.dark != null) return false;
