@@ -41,6 +41,8 @@ export interface CertifiedSlot {
   readonly uvToken: number;
   readonly triangles: LiveNumbers;
   readonly indexToken: number;
+  readonly plainNullDark: boolean;
+  readonly plainNullClip: boolean;
   readonly plainNullDarkClip: boolean;
 }
 
@@ -264,10 +266,9 @@ export function certifyAttachments(attachments: readonly LiveAttachment[]): Read
 
     const darkDesc = Object.hasOwn(descriptors, 'dark') ? descriptors.dark : undefined;
     const clipDesc = Object.hasOwn(descriptors, 'clip') ? descriptors.clip : undefined;
-    const plainNullDarkClip = Boolean(
-      darkDesc && Object.hasOwn(darkDesc, 'value') && darkDesc.value === null &&
-      clipDesc && Object.hasOwn(clipDesc, 'value') && clipDesc.value === null,
-    );
+    const plainNullDark = Boolean(darkDesc && Object.hasOwn(darkDesc, 'value') && darkDesc.value === null);
+    const plainNullClip = Boolean(clipDesc && Object.hasOwn(clipDesc, 'value') && clipDesc.value === null);
+    const plainNullDarkClip = plainNullDark && plainNullClip;
 
     if (plainNullDarkClip) certifiedStatic.add(a);
     table[i] = {
@@ -288,6 +289,8 @@ export function certifyAttachments(attachments: readonly LiveAttachment[]): Read
       uvToken,
       triangles,
       indexToken,
+      plainNullDark,
+      plainNullClip,
       plainNullDarkClip,
     };
   }
@@ -346,6 +349,29 @@ function validateRetained(a: LiveAttachment, owner: string, frame?: LiveFrame): 
     }
     if (spanToken(triangles)) checkedIndices.set(triangles, count);
   }
+}
+
+/** Validate dynamic dark/clip fields on an otherwise certified static attachment. */
+export function checkDynamicDarkClip(
+  owner: string,
+  slot: string,
+  dark: LiveAttachment['dark'],
+  clip: LiveAttachment['clip'],
+): void {
+  if (dark !== null) {
+    numbers(dark, owner, 'dark', slot);
+    dense(dark, owner, slot, 'dark');
+  }
+  if (clip !== null) {
+    numbers(clip?.polygon, owner, 'clip.polygon', slot);
+    dense(clip.polygon, owner, slot, 'clip.polygon');
+  }
+}
+
+/** Check finite vertex and tint spans for a certified slot whose dark/clip were already observed as null. */
+export function checkRetainedDynamic(frame: LiveFrame, cert: CertifiedSlot, owner: string): void {
+  finite(owner, cert.slot, 'vertices', frame.vertices, cert.offset, cert.count);
+  finite(owner, cert.slot, 'tint', frame.tint, cert.tintOffset, 4);
 }
 
 /** Unchecked hosts have already handled the dynamic tuples. */
