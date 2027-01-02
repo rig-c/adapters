@@ -45,6 +45,11 @@ class BatchElement implements Pixi.DefaultBatchableMeshElement {
   readonly packAsQuad = false;
   readonly indexOffset = 0;
   readonly attributeOffset = 0;
+  readonly positions: Float32Array;
+  readonly uvs: Float32Array;
+  readonly indices: Uint32Array;
+  readonly attributeSize: number;
+  readonly indexSize: number;
   roundPixels: 0 | 1 = 0;
   color = 0xffffffff;
   transform!: Pixi.Matrix;
@@ -55,20 +60,22 @@ class BatchElement implements Pixi.DefaultBatchableMeshElement {
   _batcher!: Pixi.Batcher;
   _batch!: Pixi.Batch;
 
-  constructor(private readonly draw: DirectDraw) {}
+  constructor(private readonly draw: DirectDraw) {
+    this.positions = draw.positions;
+    this.uvs = draw.uvs;
+    this.indices = draw.indices;
+    this.attributeSize = draw.positions.length / 2;
+    this.indexSize = draw.indices.length;
+  }
 
-  get positions() { return this.draw.positions; }
-  get uvs() { return this.draw.uvs; }
-  get indices() { return this.draw.indices; }
   get texture() { return this.draw.texture; }
   get blendMode() { return this.draw.blendMode; }
-  get attributeSize() { return this.positions.length / 2; }
-  get indexSize() { return this.indices.length; }
 
-  update(view: DirectView, roundPixels: 0 | 1): void {
-    this.transform = view.groupTransform;
-    this.color = ((this.draw.alpha * view.groupAlpha * 255) << 24) |
-      Pixi.multiplyColors(this.draw.tint, view.groupColor);
+  update(transform: Pixi.Matrix, groupAlpha255: number, groupColor: number, roundPixels: 0 | 1): void {
+    this.transform = transform;
+    const draw = this.draw;
+    const rgb = groupColor === 0xffffff ? draw.tint : Pixi.multiplyColors(draw.tint, groupColor);
+    this.color = ((draw.alpha * groupAlpha255) << 24) | rgb;
     this.roundPixels = roundPixels;
   }
 }
@@ -121,14 +128,20 @@ class DirectPipe implements Pixi.RenderPipe<DirectView> {
     }
     const batch = this.renderer.renderPipes.batch;
     const roundPixels = (this.renderer._roundPixels | view._roundPixels) as 0 | 1;
+    const transform = view.groupTransform;
+    const groupAlpha255 = view.groupAlpha * 255;
+    const groupColor = view.groupColor;
+    const elements = entry.elements;
     let blend: Pixi.BLEND_MODES = 'normal';
-    for (const element of entry.elements) {
-      element.update(view, roundPixels);
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const element = elements[i];
+      element.update(transform, groupAlpha255, groupColor, roundPixels);
       // Break explicitly at blend boundaries. The 8.22 batcher assigns the
       // first texture's tick before its implicit break changes the tick.
-      if (element.blendMode !== blend) {
+      const elementBlend = element.blendMode;
+      if (elementBlend !== blend) {
         batch.break(instructions);
-        blend = element.blendMode;
+        blend = elementBlend;
       }
       batch.addToBatch(element, instructions);
       // Pixi chooses index width by index count. A sparse mesh can still
@@ -149,8 +162,13 @@ class DirectPipe implements Pixi.RenderPipe<DirectView> {
     const entry = this.packed(view);
     if (entry?.layout !== view.layout) return;
     const roundPixels = (this.renderer._roundPixels | view._roundPixels) as 0 | 1;
-    for (const element of entry.elements) {
-      element.update(view, roundPixels);
+    const transform = view.groupTransform;
+    const groupAlpha255 = view.groupAlpha * 255;
+    const groupColor = view.groupColor;
+    const elements = entry.elements;
+    for (let i = 0, len = elements.length; i < len; i++) {
+      const element = elements[i];
+      element.update(transform, groupAlpha255, groupColor, roundPixels);
       element._batcher.updateElement(element);
     }
   }

@@ -178,12 +178,12 @@ export class PixiRenderer {
       createPages: () => new DirectPageTextures((pageImage, pma) => this.textures.sourceFor(pageImage, pma)),
       pageImageFor: (slot, ordinal) => {
         const pageImage = this.assets.pageImages.get(slot.page);
-        const width = pageImage?.naturalWidth ?? pageImage?.width ?? 0;
-        const height = pageImage?.naturalHeight ?? pageImage?.height ?? 0;
-        if (!pageImage || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-          throw new Error(`PIXI_DIRECT_PAGE: drawOrder[${ordinal}] slot "${slot.slot}" page "${slot.page}" needs a decoded page image`);
+        if (pageImage) {
+          const width = pageImage.naturalWidth ?? pageImage.width ?? 0;
+          const height = pageImage.naturalHeight ?? pageImage.height ?? 0;
+          if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) return pageImage;
         }
-        return pageImage;
+        throw new Error(`PIXI_DIRECT_PAGE: drawOrder[${ordinal}] slot "${slot.slot}" page "${slot.page}" needs a decoded page image`);
       },
       updateGroup: () => {
         this.autoPromotedRenderGroup = updateRenderGroup(root, this.useRenderGroup, this.autoPromotedRenderGroup);
